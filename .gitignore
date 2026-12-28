@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Virtual environments
+.venv/
+.venv313/
+venv/
+
+# Environment and secrets
+.env
+.env.*
+!.env.example
+
+# Database
+phishsense.db
+*.db
+
+# Datasets
+datasets/*.csv
+
+# Large trained model
+models/url_model.pkl
+
+# Generated URL feature cache
+models/url_features.npy
+models/url_features_meta.json
+
+# IDE
+.vscode/

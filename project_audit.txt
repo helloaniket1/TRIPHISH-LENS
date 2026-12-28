@@ -1,0 +1,5758 @@
+
+
+========== .gitignore ==========
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Virtual environments
+.venv/
+.venv313/
+venv/
+
+# Environment and secrets
+.env
+.env.*
+!.env.example
+
+# Database
+phishsense.db
+*.db
+
+# Datasets
+datasets/*.csv
+
+# Large trained model
+models/url_model.pkl
+
+# Generated URL feature cache
+models/url_features.npy
+models/url_features_meta.json
+
+# IDE
+.vscode/
+
+
+========== App.py ==========
+from __future__ import annotations
+
+import os
+import re
+from pathlib import Path
+
+import joblib
+import pytesseract
+from flask import Flask, render_template, request, redirect, url_for, flash
+from flask_sqlalchemy import SQLAlchemy
+from flask_login import (
+    LoginManager,
+    UserMixin,
+    login_user,
+    logout_user,
+    login_required,
+    current_user,
+)
+from werkzeug.security import generate_password_hash, check_password_hash
+from PIL import Image, UnidentifiedImageError
+
+from utils.Features import analyze_url, extract_features
+from utils.scoring import (
+    apply_overrides,
+    combine,
+    make_reasons,
+    risk_label,
+    score_from_points,
+)
+from utils.text_rules import email_rules, extract_urls, sms_rules
+
+BASE_DIR = Path(__file__).resolve().parent
+MODELS_DIR = BASE_DIR / "models"
+
+app = Flask(__name__)
+
+app.config["SECRET_KEY"] = [REDACTED]
+
+if not app.config["SECRET_KEY"]:
+    [REDACTED]
+app.config["SQLALCHEMY_DATABASE_URI"] = "sqlite:///" + str(BASE_DIR / "phishsense.db")
+app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
+
+db = SQLAlchemy(app)
+
+login_manager = LoginManager()
+login_manager.init_app(app)
+login_manager.login_view = "login"
+login_manager.login_message = "Please log in to use the phishing scanners."
+
+
+class User(UserMixin, db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    username = db.Column(db.String(80), unique=True, nullable=False)
+    email = db.Column(db.String(120), unique=True, nullable=False)
+    password_hash = db.Column(db.String(255), nullable=[REDACTED]
+
+
+class ScanHistory(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    user_id = db.Column(db.Integer, db.ForeignKey("user.id"), nullable=False)
+    scan_type = db.Column(db.String(20), nullable=False)
+    input_text = db.Column(db.Text, nullable=False)
+    risk_label = db.Column(db.String(30), nullable=False)
+    risk_percentage = db.Column(db.Float, nullable=False)
+    reasons = db.Column(db.Text, nullable=False, default="")
+    created_at = db.Column(db.DateTime, nullable=False, default=db.func.now())
+
+
+def save_scan(scan_type, input_text, label, percentage, reasons):
+    record = ScanHistory(
+        user_id=current_user.id,
+        scan_type=scan_type,
+        input_text=input_text[:5000],
+        risk_label=label,
+        risk_percentage=float(percentage),
+        reasons="; ".join(
+            reason["text"] for reason in reasons
+        ),
+    )
+
+    db.session.add(record)
+    db.session.commit()
+
+    return record.id
+
+
+@login_manager.user_loader
+def load_user(user_id):
+    return db.session.get(User, int(user_id))
+
+
+def save_scan(scan_type, input_text, label, percentage, reasons):
+    record = ScanHistory(
+        user_id=current_user.id,
+        scan_type=scan_type,
+        input_text=input_text[:5000],
+        risk_label=label,
+        risk_percentage=float(percentage),
+        reasons="; ".join(reason["text"] for reason in reasons),
+    )
+
+    db.session.add(record)
+    db.session.commit()
+
+    return record.id
+
+app.config["MAX_CONTENT_LENGTH"] = 5 * 1024 * 1024
+
+ALLOWED_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
+
+
+def _load_model(filename: str):
+    path = MODELS_DIR / filename
+
+    if not path.exists():
+        return None
+
+    try:
+        return joblib.load(path)
+    except Exception:
+        return None
+
+
+url_model = _load_model("url_model.pkl")
+email_model = _load_model("email_model.pkl")
+sms_model = _load_model("sms_model.pkl")
+
+
+def _model_error(model_name: str) -> str:
+    return (
+        f"{model_name} model is missing or could not be loaded. "
+        f"Run the corresponding training script in ml_models/ first."
+    )
+
+
+def _image_text(upload) -> str:
+    if not upload or not upload.filename:
+        return ""
+
+    suffix = Path(upload.filename).suffix.lower()
+
+    if suffix not in ALLOWED_IMAGE_EXTENSIONS:
+        raise ValueError(
+            "Only PNG, JPG, JPEG and WEBP screenshots are allowed."
+        )
+
+    try:
+        image = Image.open(upload.stream)
+        image.verify()
+
+        upload.stream.seek(0)
+        image = Image.open(upload.stream)
+
+        return pytesseract.image_to_string(image)
+
+    except (UnidentifiedImageError, OSError) as exc:
+        raise ValueError(
+            "The uploaded screenshot is not a valid image."
+        ) from exc
+
+
+def _class_probability(model, text_or_features, class_value) -> float:
+    if model is None or not hasattr(model, "predict_proba"):
+        return 0.0
+
+    probs = model.predict_proba(text_or_features)[0]
+    classes = list(getattr(model, "classes_", []))
+
+    if class_value not in classes:
+        return 0.0
+
+    index = classes.index(class_value)
+    return float(probs[index] * 100.0)
+
+
+def _url_rule_score(info: dict) -> tuple[float, list[tuple[str, float]]]:
+    signals = info["signals"]
+    points = 0.0
+    reasons = []
+
+    checks = [
+        ("@" in info["normalized"], 18, "@ symbol detected"),
+        (signals["ip_host"], 35, "IP-address host detected"),
+        (signals["punycode"], 30, "Punycode hostname detected"),
+        (signals["non_ascii"], 25, "Non-ASCII hostname characters detected"),
+        (signals["brand_wrong_place"], 30, "Brand name appears outside its legitimate domain"),
+        (signals["typosquat"], 28, "Possible typosquatting detected"),
+        (signals["suspicious_tld"], 15, f"Suspicious TLD detected: .{info['tld']}"),
+        (signals["shortener"], 12, "URL shortener detected"),
+        (
+            bool(signals["credential_hits"]),
+            min(15, len(signals["credential_hits"]) * 5),
+            "Credential/security keyword in host or path",
+        ),
+        (len(info["normalized"]) > 75, 8, "Unusually long URL"),
+        (len(info["host"].split(".")[:-2]), 8, "Deep subdomain structure"),
+        (signals["nonstandard_port"], 10, "Non-standard port detected"),
+        ("//" in info["path"], 8, "Double slash in URL path"),
+        (info["normalized"].count("%") >= 3, 6, "Encoded characters detected"),
+        (
+            (
+                len(
+                    [
+                        value
+                        for value in info["normalized"].split("?")[-1].split("&")
+                        if value
+                    ]
+                ) >= 5
+                if "?" in info["normalized"]
+                else False
+            ),
+            6,
+            "Many query parameters",
+        ),
+        (signals["dangerous_extension"], 20, "Potentially dangerous file extension"),
+    ]
+
+    for condition, weight, reason in checks:
+        if condition:
+            points += weight
+            reasons.append((reason, float(weight)))
+
+    return min(points, 100.0), reasons
+
+
+def _analyze_url_for_route(raw_url: str):
+    info = analyze_url(raw_url)
+
+    rule_pct, reasons = _url_rule_score(info)
+
+    if url_model is None:
+        raise RuntimeError(_model_error("URL"))
+
+    ml_pct = _class_probability(
+        url_model,
+        info["features"].reshape(1, -1),
+        1,
+    )
+
+    final = combine(rule_pct, ml_pct)
+    final = apply_overrides(
+        final,
+        info["hard_flags"],
+        info["trusted"],
+    )
+
+    if info["trusted"] and not info["hard_flags"]:
+        reasons.append(
+            (
+                f"Trusted registered domain: {info['registered_domain']}",
+                0,
+            )
+        )
+
+    reasons = make_reasons(reasons)
+
+    return (
+        final,
+        ml_pct,
+        rule_pct,
+        risk_label(final),
+        reasons,
+    )
+
+# REGISTER---------------------
+
+@app.route("/register", methods=["GET", "POST"])
+def register():
+
+    if request.method == "POST":
+        username = request.form.get("username", "").strip()
+        email = request.form.get("email", "").strip().lower()
+        password = [REDACTED]
+        confirm_password = [REDACTED]
+
+        if not username or not email or not password or not confirm_password:
+            [REDACTED]
+
+        elif len(username) > 80 or len(email) > 120:
+            flash("Username or email is too long.", "error")
+
+        elif password != confirm_password:
+            [REDACTED]
+
+        elif len(password) < 8:
+            [REDACTED]
+
+        elif User.query.filter(
+            (User.username == username) | (User.email == email)
+        ).first():
+            flash("Username or email already exists.", "error")
+
+        else:
+            user = User(
+                username=username,
+                email=email,
+                password_hash=[REDACTED]
+            )
+
+            db.session.add(user)
+            db.session.commit()
+
+            flash("Account created successfully. Please login.", "success")
+            return redirect(url_for("login"))
+
+    return render_template("register.html")
+
+
+# LOGIN--------------------
+
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    if request.method == "POST":
+        identity = request.form.get("identity", "").strip()
+        password = [REDACTED]
+
+        user = User.query.filter(
+            (User.username == identity) | (User.email == identity.lower())
+        ).first()
+
+        if user and check_password_hash(user.password_hash, password):
+            [REDACTED]
+
+            flash("Logged in successfully.", "success")
+
+            return redirect(url_for("dashboard"))
+
+        flash("Invalid username/email or password.", "error")
+
+    return render_template("login.html")
+
+
+# LOGOUT--------------------
+
+@app.route("/logout")
+@login_required
+def logout():
+    logout_user()
+    flash("You have been logged out.", "success")
+    response = redirect(url_for("home"))
+    response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+    response.headers["Pragma"] = "no-cache"
+    response.headers["Expires"] = "0"
+    return response
+
+
+@app.after_request
+def prevent_cache(response):
+    response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+    response.headers["Pragma"] = "no-cache"
+    response.headers["Expires"] = "0"
+    return response
+
+# DASHBOARD--------------------
+@app.route("/dashboard")
+@login_required
+def dashboard():
+    return render_template("dashboard.html")
+
+# SCAN HISTORY--------------------
+
+@app.route("/history")
+@login_required
+def history():
+    scans = (
+        ScanHistory.query.filter_by(user_id=current_user.id)
+        .order_by(ScanHistory.created_at.desc())
+        .limit(100)
+        .all()
+    )
+
+    return render_template("history.html", scans=scans)
+
+
+# HOME--------------------
+
+
+@app.route("/")
+def home():
+    return render_template("home.html")
+
+
+# URL PHISHING CHECK--------------------
+
+
+@app.route("/url", methods=["GET", "POST"])
+@login_required
+def form():
+
+    if request.method == "GET":
+        return render_template("url.html")
+
+    raw_url = request.form.get("url", "").strip()
+
+    if not raw_url:
+        return render_template(
+            "url.html",
+            error="Please enter a URL."
+        )
+
+    try:
+        final, ml_pct, rule_pct, label, reasons = _analyze_url_for_route(raw_url)
+
+        scan_id = save_scan(
+            "URL",
+            raw_url,
+            label,
+            final,
+            reasons
+        )
+
+        return redirect(
+            url_for("scan_result", scan_id=scan_id)
+        )
+
+    except (ValueError, RuntimeError) as exc:
+        return render_template(
+            "url.html",
+            error=str(exc),
+            url=raw_url
+        )
+
+# EMAIL PHISHING CHECK--------------------
+
+
+@app.route("/email", methods=["GET", "POST"])
+@login_required
+def email_check():
+
+    if request.method == "GET":
+        return render_template("email.html")
+
+    email_text = request.form.get("email", "").strip()
+    screenshot = request.files.get("screenshot")
+
+    try:
+        extracted = _image_text(screenshot)
+
+        if extracted:
+            email_text = f"{email_text}\n{extracted}".strip()
+
+        if not email_text:
+            return render_template(
+                "email.html",
+                error="Please enter email text or upload a screenshot.",
+            )
+
+        if email_model is None:
+            raise RuntimeError(_model_error("Email"))
+
+        rule_pct, reasons, hard_flags = email_rules(email_text)
+
+        grammar_points = 0.0
+        grammar_reason = None
+
+        if os.getenv("GRAMMAR_ENABLED", "0") == "1":
+            try:
+                import language_tool_python
+
+                tool = language_tool_python.LanguageTool("en-US")
+                errors = len(tool.check(email_text))
+
+                grammar_points = min(10.0, errors * 1.5)
+
+                if grammar_points:
+                    grammar_reason = (
+                        f"Grammar/spelling anomalies detected ({errors})",
+                        grammar_points,
+                    )
+
+                tool.close()
+
+            except Exception:
+                grammar_points = 0.0
+
+        if grammar_reason:
+            reasons.append(grammar_reason)
+            rule_pct = min(100.0, rule_pct + grammar_points)
+
+        if extracted:
+            reasons.append(("Text read from screenshot (OCR)", 0))
+
+        ml_pct = _class_probability(
+            email_model,
+            [email_text],
+            1,
+        )
+
+        final = combine(rule_pct, ml_pct)
+        final = apply_overrides(final, hard_flags, False)
+
+        reasons = make_reasons(reasons)
+        label = risk_label(final)
+
+        scan_id = save_scan(
+            "Email",
+            email_text,
+            label,
+            final,
+            reasons
+        )
+
+        return redirect(
+            url_for("scan_result", scan_id=scan_id)
+        )
+
+    except (ValueError, RuntimeError) as exc:
+        return render_template(
+            "email.html",
+            error=str(exc),
+            email_text=email_text,
+        )
+
+# SMS PHISHING CHECK--------------------
+
+
+@app.route("/sms", methods=["GET", "POST"])
+@login_required
+def sms_check():
+
+    if request.method == "GET":
+        return render_template("sms.html")
+
+    sms = request.form.get("sms", "").strip()
+    sender = request.form.get("sender", "").strip()
+    screenshot = request.files.get("screenshot")
+
+    try:
+        extracted = _image_text(screenshot)
+
+        if extracted:
+            sms = f"{sms}\n{extracted}".strip()
+
+        if not sms:
+            return render_template(
+                "sms.html",
+                error="Please enter SMS text or upload a screenshot.",
+            )
+
+        if sms_model is None:
+            raise RuntimeError(_model_error("SMS"))
+
+        rule_pct, reasons, hard_flags = sms_rules(sms, sender)
+
+        urls = extract_urls(sms)
+        max_url_risk = 0.0
+
+        for url in urls:
+            try:
+                url_final, _, _, _, _ = _analyze_url_for_route(url)
+                max_url_risk = max(max_url_risk, url_final)
+            except (ValueError, RuntimeError):
+                continue
+
+        if max_url_risk:
+            points = min(25.0, max_url_risk * 0.25)
+            rule_pct = min(100.0, rule_pct + points)
+
+            reasons.append(
+                (
+                    f"Highest linked URL risk: {max_url_risk:.0f}%",
+                    points,
+                )
+            )
+
+        if extracted:
+            reasons.append(("Text read from screenshot (OCR)", 0))
+
+        probs = sms_model.predict_proba([sms])[0]
+        classes = list(getattr(sms_model, "classes_", []))
+
+        smishing_prob = (
+            probs[classes.index(2)] * 100
+            if 2 in classes
+            else 0.0
+        )
+
+        spam_prob = (
+            probs[classes.index(1)] * 100
+            if 1 in classes
+            else 0.0
+        )
+
+        ml_pct = min(100.0, smishing_prob + 0.5 * spam_prob)
+
+        final = combine(rule_pct, ml_pct)
+        final = apply_overrides(final, hard_flags, False)
+
+        reasons = make_reasons(reasons)
+        label = risk_label(final)
+
+        scan_id = save_scan(
+            "SMS",
+            sms,
+            label,
+            final,
+            reasons
+        )
+
+        return redirect(
+            url_for("scan_result", scan_id=scan_id)
+        )
+
+    except (ValueError, RuntimeError) as exc:
+        return render_template(
+            "sms.html",
+            error=str(exc),
+            sms=sms,
+        )
+
+#history--------------------------
+
+@app.route("/result/<int:scan_id>")
+@login_required
+def scan_result(scan_id):
+    scan = ScanHistory.query.filter_by(
+        id=scan_id,
+        user_id=current_user.id
+    ).first_or_404()
+
+    reasons = [
+        reason.strip()
+        for reason in scan.reasons.split(";")
+        if reason.strip()
+    ]
+
+    return render_template(
+        "result.html",
+        scan=scan,
+        reasons=reasons
+    )
+
+# RECOVERY PAGE--------------------
+
+@app.route("/recovery", methods=["GET", "POST"])
+def recovery():
+    recovery_type = (
+        request.form.get("type")
+        if request.method == "POST"
+        else None
+    )
+
+    steps = {
+        "password": [REDACTED]
+            "Immediately change your password on the real website.",
+            "Enable two-factor authentication.",
+            "Log out from all devices.",
+            "Check login activity and remove unknown sessions.",
+        ],
+        "bank": [
+            "Call your bank using the official number immediately.",
+            "Block your debit/credit card if required.",
+            "Freeze online banking temporarily if advised by your bank.",
+            "Call Cyber Crime Helpline 1930 in India.",
+        ],
+        "otp": [
+            "Immediately contact the relevant bank/service.",
+            "Ask them to secure or block the affected account.",
+            "Monitor transactions and login activity carefully.",
+        ],
+        "device": [
+            "Disconnect the affected device from the internet if compromise is suspected.",
+            "Run a full antivirus/security scan.",
+            "Uninstall unknown applications.",
+            "Change passwords from another trusted device.",
+        ],
+    }.get(recovery_type, [])
+
+    return render_template(
+        "recovery.html",
+        steps=steps,
+        recovery_type=recovery_type,
+    )
+
+# UPLOAD SIZE ERROR--------------------
+
+@app.errorhandler(413)
+def too_large(_error):
+    return (
+        render_template(
+            "home.html",
+            error="Uploaded file is too large. Maximum size is 5 MB.",
+        ),
+        413,
+    )
+
+
+if __name__ == "__main__":
+    debug = os.getenv("FLASK_DEBUG", "0").lower() in {
+        "1",
+        "true",
+        "yes",
+    }
+
+    with app.app_context():
+        db.create_all()
+
+    app.run(debug=debug)
+
+
+========== ml_models\email_ml_model.py ==========
+
+"""Train the email phishing detection model."""
+
+from pathlib import Path
+
+import joblib
+import pandas as pd
+
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import classification_report, roc_auc_score
+from sklearn.model_selection import train_test_split
+from sklearn.pipeline import Pipeline
+
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+DATA_PATH = BASE_DIR / "datasets" / "Phishing_Email.csv"
+MODEL_DIR = BASE_DIR / "models"
+
+MODEL_DIR.mkdir(exist_ok=True)
+
+
+def main():
+    if not DATA_PATH.exists():
+        raise FileNotFoundError(f"Dataset not found: {DATA_PATH}")
+
+    print("Loading Email Dataset...")
+
+    data = pd.read_csv(
+        DATA_PATH,
+        usecols=["Email Text", "Email Type"]
+    ).fillna("")
+
+    text = data["Email Text"].astype(str).str.strip()
+
+    labels = data["Email Type"].map({
+        "Safe Email": 0,
+        "Phishing Email": 1
+    })
+
+    valid = text.ne("") & labels.notna()
+
+    text = text[valid]
+    labels = labels[valid].astype(int)
+
+    print(f"Total Emails: {len(text)}")
+    print(f"Legitimate Emails: {(labels == 0).sum()}")
+    print(f"Phishing Emails: {(labels == 1).sum()}")
+
+    X_train, X_test, y_train, y_test = train_test_split(
+        text,
+        labels,
+        test_size=0.2,
+        random_state=42,
+        stratify=labels
+    )
+
+    model = Pipeline([
+        (
+            "tfidf",
+            TfidfVectorizer(
+                max_features=50000,
+                ngram_range=(1, 2),
+                min_df=3,
+                sublinear_tf=True,
+                strip_accents="unicode"
+            )
+        ),
+        (
+            "classifier",
+            LogisticRegression(
+                max_iter=2000,
+                class_weight="balanced",
+                C=4.0
+            )
+        )
+    ])
+
+    print("\nTraining Email Phishing Model...")
+
+    model.fit(X_train, y_train)
+
+    predictions = model.predict(X_test)
+    probabilities = model.predict_proba(X_test)
+
+    phishing_class = list(model.classes_).index(1)
+    phishing_scores = probabilities[:, phishing_class]
+
+    print("\nEmail Phishing Model Evaluation")
+    print("-" * 35)
+
+    print(
+        classification_report(
+            y_test,
+            predictions,
+            target_names=["Legitimate", "Phishing"],
+            digits=4
+        )
+    )
+
+    print(
+        f"ROC-AUC: {roc_auc_score(y_test, phishing_scores):.4f}"
+    )
+
+    model_path = MODEL_DIR / "email_model.pkl"
+
+    joblib.dump(model, model_path)
+
+    print(f"\nModel saved to: {model_path}")
+    print(f"Classes: {model.classes_}")
+
+
+if __name__ == "__main__":
+    main()
+
+
+
+========== ml_models\sms_ml_model.py ==========
+
+"""Train the SMS phishing detection model."""
+
+from pathlib import Path
+import json
+
+import joblib
+import numpy as np
+import pandas as pd
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import classification_report, confusion_matrix, recall_score
+from sklearn.model_selection import train_test_split
+from sklearn.pipeline import FeatureUnion, Pipeline
+
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+DATA_PATH = BASE_DIR / "datasets" / "spam.csv"
+MODEL_DIR = BASE_DIR / "models"
+
+MODEL_DIR.mkdir(exist_ok=True)
+
+
+def main():
+    if not DATA_PATH.exists():
+        raise FileNotFoundError(f"Dataset not found: {DATA_PATH}")
+
+    # Load dataset
+    data = pd.read_csv(
+        DATA_PATH,
+        encoding="latin-1"
+    ).fillna("")
+
+    # Fix existing dataset column names (v1/v2)
+    data.columns = data.columns.astype(str).str.strip()
+
+    if "LABEL" not in data.columns and "v1" in data.columns:
+        data = data.rename(columns={"v1": "LABEL"})
+
+    if "TEXT" not in data.columns and "v2" in data.columns:
+        data = data.rename(columns={"v2": "TEXT"})
+
+    if "LABEL" not in data.columns or "TEXT" not in data.columns:
+        raise ValueError(
+            f"Dataset must contain LABEL and TEXT columns. "
+            f"Found: {list(data.columns)}"
+        )
+
+    data = data[["LABEL", "TEXT"]].copy()
+
+    labels = data["LABEL"].astype(str).str.lower().str.strip()
+
+    label_map = {
+        "ham": 0,
+        "spam": 1,
+        "smishing": 2
+    }
+
+    unknown_labels = sorted(set(labels) - set(label_map))
+
+    if unknown_labels:
+        raise ValueError(f"Unknown SMS labels: {unknown_labels}")
+
+    y = labels.map(label_map).astype(int).to_numpy()
+    text = data["TEXT"].astype(str).to_numpy()
+
+    # Check class samples before stratified split
+    class_counts = np.bincount(y)
+
+    if np.any(class_counts[class_counts > 0] < 2):
+        raise ValueError(
+            "Each SMS class must contain at least 2 samples "
+            "for stratified train/test split."
+        )
+
+    X_train, X_test, y_train, y_test = train_test_split(
+        text,
+        y,
+        test_size=0.2,
+        random_state=42,
+        stratify=y
+    )
+
+    features = FeatureUnion([
+        (
+            "word",
+            TfidfVectorizer(
+                analyzer="word",
+                ngram_range=(1, 2),
+                min_df=2,
+                sublinear_tf=True,
+                strip_accents="unicode"
+            )
+        ),
+        (
+            "char",
+            TfidfVectorizer(
+                analyzer="char_wb",
+                ngram_range=(3, 5),
+                min_df=2,
+                sublinear_tf=True,
+                max_features=50000
+            )
+        )
+    ])
+
+    model = Pipeline([
+        ("features", features),
+        (
+            "classifier",
+            LogisticRegression(
+                max_iter=2000,
+                class_weight="balanced"
+            )
+        )
+    ])
+
+    model.fit(X_train, y_train)
+
+    predictions = model.predict(X_test)
+    probabilities = model.predict_proba(X_test)
+
+    classes = list(model.classes_)
+
+    # Fix: safely handle missing smishing/spam classes
+    smishing_scores = (
+        probabilities[:, classes.index(2)]
+        if 2 in classes
+        else np.zeros(len(X_test))
+    )
+
+    spam_scores = (
+        probabilities[:, classes.index(1)]
+        if 1 in classes
+        else np.zeros(len(X_test))
+    )
+
+    risk_scores = smishing_scores + (0.5 * spam_scores)
+
+    thresholds = np.linspace(0.05, 0.95, 91)
+    valid_thresholds = []
+
+    for threshold in thresholds:
+        smishing_prediction = smishing_scores >= threshold
+
+        recall = recall_score(
+            y_test == 2,
+            smishing_prediction,
+            zero_division=0
+        )
+
+        if recall >= 0.90:
+            valid_thresholds.append((threshold, recall))
+
+    default_recall = recall_score(
+        y_test == 2,
+        smishing_scores >= 0.50,
+        zero_division=0
+    )
+
+    if valid_thresholds:
+        alert_threshold = max(valid_thresholds, key=lambda item: item[0])[0]
+    else:
+        alert_threshold = 0.50
+
+    ham_messages = y_test == 0
+
+    if ham_messages.any():
+        ham_false_positive_rate = float(
+            np.mean(risk_scores[ham_messages] >= 0.30)
+        )
+    else:
+        ham_false_positive_rate = 0.0
+
+    print("\nSMS Model Evaluation")
+    print("-" * 30)
+
+    print(
+        classification_report(
+            y_test,
+            predictions,
+            labels=[0, 1, 2],
+            target_names=["ham", "spam", "smishing"],
+            digits=4,
+            zero_division=0
+        )
+    )
+
+    print(
+        "Confusion matrix:\n",
+        confusion_matrix(
+            y_test,
+            predictions,
+            labels=[0, 1, 2]
+        )
+    )
+
+    smishing_recall = recall_score(
+        y_test,
+        predictions,
+        labels=[2],
+        average="macro",
+        zero_division=0
+    )
+
+    print(f"Smishing recall: {smishing_recall:.4f}")
+    print(
+        "Ham false-positive rate at combined risk >= 30%:",
+        f"{ham_false_positive_rate:.4f}"
+    )
+    print(f"Smishing alert threshold: {alert_threshold:.3f}")
+
+    model_path = MODEL_DIR / "sms_model.pkl"
+    threshold_path = MODEL_DIR / "sms_threshold.json"
+
+    joblib.dump(model, model_path)
+
+    threshold_path.write_text(
+        json.dumps(
+            {"smishing_alert_threshold": float(alert_threshold)},
+            indent=2
+        ),
+        encoding="utf-8"
+    )
+
+    print(f"\nModel saved to: {model_path}")
+    print(f"Threshold saved to: {threshold_path}")
+    print(f"Classes: {model.classes_}")
+
+
+if __name__ == "__main__":
+    main()
+
+
+
+========== ml_models\url_ml_model.py ==========
+
+"""Train the URL phishing detection model."""
+
+from pathlib import Path
+import json
+import sys
+
+import joblib
+import numpy as np
+import pandas as pd
+from sklearn.calibration import CalibratedClassifierCV
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.metrics import (
+    average_precision_score,
+    classification_report,
+    confusion_matrix,
+    roc_auc_score,
+)
+from sklearn.model_selection import GroupShuffleSplit
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+
+if str(BASE_DIR) not in sys.path:
+    sys.path.insert(0, str(BASE_DIR))
+
+from utils.Features import analyze_url
+
+
+DATA_PATH = BASE_DIR / "datasets" / "PhiUSIIL_Phishing_URL_Dataset.csv"
+MODEL_DIR = BASE_DIR / "models"
+
+MODEL_DIR.mkdir(exist_ok=True)
+
+FEATURE_CACHE = MODEL_DIR / "url_features.npy"
+FEATURE_META = MODEL_DIR / "url_features_meta.json"
+
+
+def get_domain(url):
+    try:
+        result = analyze_url(url)
+        domain = result.get("registered_domain")
+
+        if domain:
+            return str(domain).strip().lower()
+
+    except Exception:
+        pass
+
+    return str(url).strip().lower()
+
+
+def extract_features(urls):
+    rows = []
+    feature_count = None
+
+    for number, url in enumerate(urls, start=1):
+        try:
+            result = analyze_url(url)
+            features = np.asarray(
+                result["features"],
+                dtype=float
+            ).reshape(-1)
+
+            if feature_count is None:
+                feature_count = len(features)
+
+            if len(features) != feature_count:
+                raise ValueError(
+                    f"Expected {feature_count} features, "
+                    f"got {len(features)}"
+                )
+
+            rows.append(features)
+
+        except Exception as error:
+            if feature_count is None:
+                feature_count = 36
+
+            rows.append(
+                np.zeros(feature_count, dtype=float)
+            )
+
+            if number <= 10:
+                print(
+                    f"Warning: could not extract features "
+                    f"for URL {number}: {error}"
+                )
+
+        if number % 10000 == 0:
+            print(f"Processed {number:,} URLs")
+
+    if not rows:
+        raise ValueError("No URLs available for feature extraction.")
+
+    features = np.vstack(rows)
+
+    print(f"Feature matrix shape: {features.shape}")
+
+    return features
+
+
+def main():
+    if not DATA_PATH.exists():
+        raise FileNotFoundError(
+            f"Dataset not found: {DATA_PATH}\n"
+            "Place PhiUSIIL_Phishing_URL_Dataset.csv inside datasets/."
+        )
+
+    print(f"Dataset: {DATA_PATH}")
+
+    data = pd.read_csv(
+        DATA_PATH,
+        usecols=["URL", "label"]
+    ).dropna(subset=["URL", "label"])
+
+    data["URL"] = data["URL"].astype(str).str.strip()
+
+    data = (
+        data[data["URL"] != ""]
+        .drop_duplicates("URL")
+        .reset_index(drop=True)
+    )
+
+    if data.empty:
+        raise ValueError("The URL dataset contains no usable rows.")
+
+    raw_labels = pd.to_numeric(
+        data["label"],
+        errors="coerce"
+    )
+
+    if raw_labels.isna().any():
+        raise ValueError(
+            "The dataset contains invalid values in the label column."
+        )
+
+    raw_labels = raw_labels.astype(int)
+
+    if not set(raw_labels.unique()).issubset({0, 1}):
+        raise ValueError(
+            f"Unexpected labels found: {sorted(raw_labels.unique())}"
+        )
+
+    # PhiUSIIL uses 1 for legitimate and 0 for phishing.
+    # The project uses 0 for legitimate and 1 for phishing.
+    labels = (1 - raw_labels).to_numpy()
+    urls = data["URL"].tolist()
+
+    print(f"Usable URLs: {len(urls):,}")
+    print(f"Legitimate: {np.sum(labels == 0):,}")
+    print(f"Phishing:   {np.sum(labels == 1):,}")
+
+    if FEATURE_CACHE.exists() and FEATURE_META.exists():
+        try:
+            metadata = json.loads(
+                FEATURE_META.read_text(encoding="utf-8")
+            )
+
+            cache_matches = (
+                metadata.get("row_count") == len(urls)
+                and metadata.get("feature_count") == 36
+                and metadata.get("source") == DATA_PATH.name
+            )
+
+            if cache_matches:
+                features = np.load(FEATURE_CACHE)
+
+                if features.shape != (
+                    len(urls),
+                    int(metadata["feature_count"])
+                ):
+                    cache_matches = False
+
+            if cache_matches:
+                print(f"Using cached features: {FEATURE_CACHE}")
+
+        except Exception:
+            cache_matches = False
+    else:
+        cache_matches = False
+
+    if not cache_matches:
+        print("Extracting URL features...")
+
+        features = extract_features(urls)
+
+        if features.ndim != 2:
+            raise ValueError(
+                f"Expected a 2D feature matrix, got {features.shape}"
+            )
+
+        np.save(FEATURE_CACHE, features)
+
+        FEATURE_META.write_text(
+            json.dumps(
+                {
+                    "row_count": len(urls),
+                    "feature_count": features.shape[1],
+                    "source": DATA_PATH.name,
+                },
+                indent=2
+            ),
+            encoding="utf-8"
+        )
+
+        print(f"Saved feature cache: {FEATURE_CACHE}")
+
+    # Add normal-looking URLs from legitimate domains.
+    # This helps reduce false positives on long paths and query strings.
+    legitimate_domains = []
+    seen_domains = set()
+
+    for url, label in zip(urls, labels):
+        if label != 0:
+            continue
+
+        domain = get_domain(url)
+
+        if domain and domain not in seen_domains:
+            seen_domains.add(domain)
+            legitimate_domains.append(domain)
+
+        if len(legitimate_domains) >= 250:
+            break
+
+    hard_negative_urls = []
+
+    for domain in legitimate_domains:
+        hard_negative_urls.extend([
+            f"https://{domain}/account/settings/profile",
+            f"https://{domain}/help/security/login",
+            f"https://{domain}/user/profile?id=12345&view=details",
+            f"https://{domain}/support/article/2026/update",
+        ])
+
+    if hard_negative_urls:
+        print(
+            f"Generating {len(hard_negative_urls):,} "
+            "additional legitimate URLs..."
+        )
+
+        hard_features = extract_features(hard_negative_urls)
+
+        if hard_features.shape[1] != features.shape[1]:
+            raise ValueError(
+                "Feature count does not match between "
+                "dataset and additional URLs."
+            )
+
+        features = np.vstack([
+            features,
+            hard_features
+        ])
+
+        labels = np.concatenate([
+            labels,
+            np.zeros(len(hard_negative_urls), dtype=int)
+        ])
+
+        groups = (
+            [get_domain(url) for url in urls]
+            + [get_domain(url) for url in hard_negative_urls]
+        )
+
+    else:
+        print("No legitimate domains found for additional URLs.")
+        groups = [get_domain(url) for url in urls]
+
+    groups = np.asarray(groups)
+
+    splitter = GroupShuffleSplit(
+        n_splits=1,
+        test_size=0.20,
+        random_state=42
+    )
+
+    train_idx, test_idx = next(
+        splitter.split(
+            features,
+            labels,
+            groups=groups
+        )
+    )
+
+    print(f"Training rows: {len(train_idx):,}")
+    print(f"Testing rows:  {len(test_idx):,}")
+
+    if len(np.unique(labels[train_idx])) < 2:
+        raise ValueError(
+            "Training data contains only one class."
+        )
+
+    classifier = RandomForestClassifier(
+        n_estimators=300,
+        min_samples_leaf=2,
+        class_weight="balanced_subsample",
+        random_state=42,
+        n_jobs=-1
+    )
+
+    model = CalibratedClassifierCV(
+        estimator=classifier,
+        method="isotonic",
+        cv=3,
+        n_jobs=-1
+    )
+
+    print("Training URL model...")
+    model.fit(features[train_idx], labels[train_idx])
+
+    predictions = model.predict(features[test_idx])
+
+    classes = list(model.classes_)
+
+    if 1 not in classes:
+        raise ValueError(
+            f"Phishing class is missing from model classes: {classes}"
+        )
+
+    phishing_index = classes.index(1)
+
+    phishing_scores = model.predict_proba(
+        features[test_idx]
+    )[:, phishing_index]
+
+    print("\nURL Model Evaluation")
+    print("-" * 30)
+
+    print(
+        classification_report(
+            labels[test_idx],
+            predictions,
+            labels=[0, 1],
+            target_names=["legitimate", "phishing"],
+            digits=4,
+            zero_division=0
+        )
+    )
+
+    print(
+        f"ROC-AUC: "
+        f"{roc_auc_score(labels[test_idx], phishing_scores):.4f}"
+    )
+
+    print(
+        f"PR-AUC:  "
+        f"{average_precision_score(labels[test_idx], phishing_scores):.4f}"
+    )
+
+    print(
+        "Confusion matrix:\n",
+        confusion_matrix(
+            labels[test_idx],
+            predictions,
+            labels=[0, 1]
+        )
+    )
+
+    model_path = MODEL_DIR / "url_model.pkl"
+
+    joblib.dump(model, model_path)
+
+    print(f"\nModel saved to: {model_path}")
+    print(f"Feature cache: {FEATURE_CACHE}")
+    print(f"Feature metadata: {FEATURE_META}")
+    print(f"Classes: {model.classes_}")
+
+
+if __name__ == "__main__":
+    main()
+
+
+
+========== README.md ==========
+# 🛡️ PhishSense — Multi-Channel Phishing Detection
+
+A Flask web app that scores **URLs, emails and SMS messages** for phishing risk. It combines trained scikit-learn models with a hand-written rule engine and explains every result with the top reasons behind the score.
+
+---
+
+## ✨ Features
+
+- **URL check**: 36 engineered features → calibrated Random Forest, plus rules for IP hosts, punycode, typosquatting, brand misuse, suspicious TLDs and more.
+- **Email check**: TF-IDF + Logistic Regression, plus rules for urgency, credential requests, link/text mismatch and Reply-To mismatch.
+- **SMS check**: word + character n-gram TF-IDF with a 3-class model (ham / spam / smishing), plus India-specific scam rules (KYC, UPI, FASTag, electricity-bill, APK, AnyDesk).
+- **SMS link analysis**: every URL found in an SMS is run through the URL analyzer and raises the SMS rule score.
+- **OCR**: upload a PNG/JPG/WEBP screenshot of an email or SMS (5 MB limit) and the text is extracted with Tesseract.
+- **Explainable output**: rule score, ML score, final score and up to 5 ranked reasons.
+- **Recovery page**: step-by-step guidance after a password, bank, OTP or device compromise (includes India's 1930 cyber-crime helpline).
+- **User accounts**: registration and login pages for accessing the application.
+- **Dashboard**: a dedicated dashboard page after login.
+- **Scan history**: a history page and local SQLite database (`phishsense.db`) for application data.
+
+---
+
+## 📸 Screenshots
+
+
+🏠 Home
+<p align="center">
+<img width="1901" height="1080" alt="Screenshot (516)" src="https://github.com/user-attachments/assets/7fc2c694-0e38-4de2-b6b5-4fa6c23db619" />
+
+</p>
+
+
+
+🔗 URL check
+<p align="center">
+ <img width="1920" height="1080" alt="Screenshot (517)" src="https://github.com/user-attachments/assets/4270fdf7-a432-4196-90c0-58562883e3e8" />
+</p>
+
+
+ 📧 Email check
+<p align="center">
+ <img width="1920" height="1080" alt="Screenshot (518)" src="https://github.com/user-attachments/assets/cb597e7b-9468-4e7b-a0a7-694432edc43e" />
+</p>
+
+💬 SMS check
+<p align="center">
+<img width="1920" height="1080" alt="Screenshot (519)" src="https://github.com/user-attachments/assets/be8cb33f-0a8c-421a-93d4-fb5e4ef7c735" />
+</p>
+
+
+
+🔴 Result: high risk
+<p align="center">
+ <img width="1920" height="912" alt="Screenshot (521)" src="https://github.com/user-attachments/assets/b2f74dde-5d58-4d80-8f00-a5007d75c638" />
+ <img width="1920" height="445" alt="Screenshot (522)" src="https://github.com/user-attachments/assets/d556be52-60e3-4ccb-9ea4-d099fbe9ed57" />
+</p>
+
+
+
+ 🟢 Result: low risk
+<p align="center">
+<img width="1901" height="1080" alt="Screenshot (525)" src="https://github.com/user-attachments/assets/b22dc35d-11ef-49f9-92c4-5f10636c80d5" />
+
+</p>
+
+
+ 🆘 Recovery guidance
+<p align="center">
+<img width="1892" height="1080" alt="Screenshot (526)" src="https://github.com/user-attachments/assets/e4db5318-4fe7-4318-a862-fcdad1dad1ee" />
+
+</p>
+
+
+---
+
+## 🔎 How scoring works
+
+```
+Final score = 0.4 × Rule score + 0.6 × ML score
+```
+
+| Final score | Risk |
+|---|---|
+| < 30 | Low |
+| 30 – 59.99 | Medium |
+| ≥ 60 | High |
+
+**Overrides** (`utils/scoring.py`):
+- Any hard flag → final score is raised to **at least 70**.
+- A trusted domain with **no** hard flag → final score is capped at **15**.
+
+**Hard flags**
+
+| Channel | Hard flags |
+|---|---|
+| URL | `@` in URL, IP-address host, punycode / non-ASCII host, brand in wrong place, possible typosquatting, credential keyword + suspicious TLD |
+| Email | credential request (send/share OTP, enter password, CVV), link text ≠ destination, threat + urgency, From/Reply-To domain mismatch |
+| SMS | OTP-sharing request, numeric sender claiming to be a bank/service |
+
+**SMS ML risk** = `P(smishing) + 0.5 × P(spam)`, capped at 100.
+
+---
+
+## 📂 Project structure
+
+```
+PHISH_SENSE/
+├── App.py
+├── README.md
+├── requirements.txt
+├── .gitignore
+├── .vscode/
+│   └── settings.json
+├── datasets/
+│   └── .gitkeep
+├── ml_models/
+│   ├── email_ml_model.py
+│   ├── sms_ml_model.py
+│   └── url_ml_model.py
+├── models/
+│   ├── email_model.pkl
+│   ├── sms_model.pkl
+│   ├── sms_threshold.json
+│   ├── url_features.npy
+│   ├── url_features_meta.json
+│   └── url_model.pkl              # large file; stored separately
+├── static/
+│   └── css/
+│       ├── app.css
+│       └── theme.css
+├── templates/
+│   ├── dashboard.html
+│   ├── email.html
+│   ├── history.html
+│   ├── home.html
+│   ├── login.html
+│   ├── recovery.html
+│   ├── register.html
+│   ├── result.html
+│   ├── sms.html
+│   └── url.html
+├── tests/
+│   └── test_detection.py
+└── utils/
+    ├── Features.py
+    ├── brands.py
+    ├── scoring.py
+    └── text_rules.py
+```
+
+### Routes
+
+| Route | Methods | Purpose |
+|---|---|---|
+| `/` | GET | Home |
+| `/url` | GET, POST | URL scan |
+| `/email` | GET, POST | Email scan (text and/or screenshot) |
+| `/sms` | GET, POST | SMS scan (text, optional sender, and/or screenshot) |
+| `/recovery` | GET, POST | Recovery steps by incident type |
+| `/dashboard` | GET | Authenticated dashboard |
+| `/login` | — | Login page (verify methods in `App.py`) |
+| `/register` | — | Registration page (verify methods in `App.py`) |
+| `/history` | — | Scan history page (verify methods in `App.py`) |
+
+---
+
+## 📊 Datasets
+
+The current project folder contains these dataset files:
+
+| Module | Dataset file |
+|---|---|
+| URL | `PhiUSIIL_Phishing_URL_Dataset.csv` |
+| Email | `Phishing_Email.csv` |
+| SMS | `spam.csv` |
+
+The CSV files are excluded from GitHub by `.gitignore` because of their size. Place the required datasets inside `datasets/` before training the models. Check the corresponding trainer in `ml_models/` for the exact column names and label mapping expected by that script.
+
+> Dataset availability and exact preprocessing requirements should be checked against the trainer scripts before retraining.
+
+| Dataset | Required filename | Required columns | Label mapping |
+|---|---|---|---|
+| URL | `PhiUSIIL_Phishing_URL_Dataset.csv` | `URL`, `label` | Raw `1 = legitimate`, `0 = phishing`; reversed during training to `0 = legitimate`, `1 = phishing` |
+| Email | `Phishing_Email.csv` | `Email Text`, `Email Type` | `Safe Email = 0`, `Phishing Email = 1` |
+| SMS | `spam.csv` | `LABEL`, `TEXT` (or `v1`, `v2`) | `ham = 0`, `spam = 1`, `smishing = 2` |
+
+Obtain each dataset separately and place the CSV files inside `datasets/` using the exact filenames shown above. The trainer scripts validate the required columns and labels.
+
+
+---
+
+## 🧠 Models
+
+| Model | Algorithm | Notes |
+|---|---|---|
+| URL | `RandomForest` (300 trees, balanced) wrapped in `CalibratedClassifierCV` (isotonic, cv=3) | De-duplicated URLs, domain-grouped 80/20 split (`GroupShuffleSplit`), ~1,000 synthetic "hard negative" URLs (deep paths on legit domains), feature matrix cached to `models/url_features.npy` |
+| Email | TF-IDF (50k features, 1–2 grams) → Logistic Regression (`C=4`, balanced) | Stratified 80/20 split |
+| SMS | TF-IDF word 1–2 grams + char_wb 3–5 grams → Logistic Regression (balanced) | Stratified 80/20 split, saves a smishing alert threshold to `models/sms_threshold.json` |
+
+Each trainer prints a classification report and ROC-AUC (and PR-AUC / confusion matrix for URL and SMS).
+
+---
+
+## 📈 Model Performance
+
+All scores below are measured on held-out test sets from the datasets listed above, not on live traffic.
+
+### URL model (36 lexical features + calibrated Random Forest)
+
+Test set: 42,069 URLs (20% domain-grouped split)
+
+| Class | Precision | Recall | F1 | Support |
+|---|---|---|---|---|
+| Legitimate | 0.9894 | 0.9893 | 0.9894 | 27,126 |
+| Phishing | 0.9807 | 0.9807 | 0.9807 | 14,943 |
+
+Accuracy: **98.63%** | ROC-AUC: **0.9967** | PR-AUC: **0.9959**
+
+**Confusion matrix**
+
+| | Predicted legit | Predicted phishing |
+|---|---|---|
+| **Actual legit** | 26837 (TN) | 289 (FP) |
+| **Actual phishing** | 288 (FN) | 14655 (TP) |
+
+- Legitimate URLs flagged as phishing: **1.07%** (289 / 27,126).
+- Phishing URLs missed: **1.93%** (288 / 14,943).
+- Because the split is grouped by domain, no domain appears in both train and test.
+
+> The test set is about 35% phishing, much higher than real traffic, and the PhiUSIIL dataset is relatively easy. Real-world precision will likely be lower, so treat these as upper-bound estimates.
+
+### Email model (TF-IDF + Logistic Regression)
+
+Test set: 7,831 emails (20% stratified split)
+
+| Class | Precision | Recall | F1 | Support |
+|---|---|---|---|---|
+| Legitimate | 0.9965 | 0.9988 | 0.9977 | 3,462 |
+| Phishing | 0.9991 | 0.9973 | 0.9982 | 4,369 |
+
+Accuracy: **99.80%** | ROC-AUC: **0.9998**
+
+**Confusion matrix**
+
+| | Predicted legit | Predicted phishing |
+|---|---|---|
+| **Actual legit** | 3458 (TN) | 4 (FP) |
+| **Actual phishing** | 12 (FN) | 4357 (TP) |
+
+Only 4 legitimate emails were flagged as phishing and 12 phishing emails were missed.
+
+> These scores are on `CEAS_08` (2008), which is an easy and dated corpus, so they likely overstate performance on modern phishing emails.
+
+### SMS model (word + char TF-IDF + Logistic Regression)
+
+Test set: 2,039 messages (20% stratified split, 3 classes)
+
+| Class | Precision | Recall | F1 | Support |
+|---|---|---|---|---|
+| Ham | 1.0000 | 0.9941 | 0.9970 | 679 |
+| Spam | 0.9555 | 0.9779 | 0.9666 | 680 |
+| Smishing | 0.9760 | 0.9588 | 0.9674 | 680 |
+
+Accuracy: **97.69%** | Macro F1: **0.9770**
+
+**Confusion matrix**
+
+| | Predicted ham | Predicted spam | Predicted smishing |
+|---|---|---|---|
+| **Actual ham** | 675 | 3 | 1 |
+| **Actual spam** | 0 | 665 | 15 |
+| **Actual smishing** | 0 | 28 | 652 |
+
+- No spam or smishing message was predicted as ham.
+- The main confusion is between **spam and smishing**: 28 smishing messages were labelled spam and 15 spam messages were labelled smishing. Since the SMS risk score is `P(smishing) + 0.5 × P(spam)`, a smishing message labelled spam still gets a partial risk score.
+- Ham false-positive rate at combined risk ≥ 30%: **1.18%**.
+- Smishing recall: **95.88%**.
+
+> The SMS dataset is small (~10k messages), so performance on new scam styles may be lower.
+
+---
+
+## 🌲 Random Forest in this project (URL model)
+
+The **URL detector** is the only module that uses Random Forest. The email and SMS detectors use TF-IDF + Logistic Regression instead, because they work on free text.
+
+### What it is
+
+A Random Forest is an ensemble of many decision trees. Each tree is trained on a random sample of the data and a random subset of features, and the final prediction is the combined vote of all trees. This makes it far more stable than a single tree and resistant to overfitting.
+
+### Why it fits URLs
+
+- The input is a **36-number feature vector** (lengths, counts, flags, ratios), which is tabular data where tree models work very well.
+- It captures non-linear combinations (for example, "long URL **and** many hyphens **and** suspicious TLD") without manual rules.
+- It needs no feature scaling and predicts quickly.
+
+### Where it is used
+
+```
+URL typed by user
+      ↓
+utils/Features.py → analyze_url()      → 36 features
+      ↓
+models/url_model.pkl (Random Forest)   → P(phishing)  = ML score
+      ↓
+app.py: final = 0.4 × rule score + 0.6 × ML score → overrides → risk label
+```
+
+Training lives in `ml_models/url_ml_model.py`; inference is `_class_probability(url_model, features, 1)` in `app.py`.
+
+### Configuration
+
+| Setting | Value | Why |
+|---|---|---|
+| `n_estimators` | 300 | Enough trees for stable probabilities |
+| `min_samples_leaf` | 2 | Avoids memorizing single URLs |
+| `class_weight` | `balanced_subsample` | Handles class imbalance per tree |
+| `random_state` | 42 | Reproducible results |
+| `n_jobs` | -1 | Uses all CPU cores |
+| Wrapper | `CalibratedClassifierCV(method="isotonic", cv=3)` | Turns raw votes into reliable probabilities, so "85%" means about 85% |
+
+### Training steps
+
+1. Load `URL` and `label` from PhiUSIIL, drop empty rows and duplicate URLs.
+2. Flip labels so `1 = phishing`, `0 = legitimate`.
+3. Extract (or load from cache) the 36 features per URL.
+4. Add synthetic **hard negatives**: benign-looking deep URLs such as `/account/settings/profile` on ~250 legitimate domains, so the model doesn't treat every login or account path as phishing.
+5. Split 80/20 with `GroupShuffleSplit` by registered domain, so the same domain never appears in both train and test.
+6. Fit the calibrated Random Forest, print precision/recall, ROC-AUC, PR-AUC and the confusion matrix, and save `models/url_model.pkl`.
+
+### The 36 features
+
+| Group | Features |
+|---|---|
+| Length and counts | URL, host and path length; counts of `.` `-` `_` `@` `%` `/` `?` `=`; query parameters |
+| Characters | digits, uppercase, letters, digit ratio |
+| Host structure | host tokens, subdomain count, domain label length, longest token, host hyphens, host digits |
+| Security flags | suspicious TLD, brand in wrong place, typosquatting, punycode, non-ASCII, URL shortener, credential keyword count, non-standard port, `data:`/`javascript:` scheme, `//` in path, dangerous file extension, long URL (> 75 chars) |
+| Randomness | domain entropy, vowel/consonant ratio |
+
+### Limitations
+
+- Features are purely **lexical**: the model never visits the page, checks WHOIS or looks at page content.
+- The saved `url_model.pkl` is large (~300 MB) because calibration with `cv=3` stores three fitted forests of 300 trees each.
+- Always load pickles only from files you trained yourself.
+
+---
+
+## ⚙️ Setup
+
+```bash
+# 1. Create a virtual environment
+python -m venv venv
+venv\Scripts\activate  # Windows CMD
+
+# 2. Install dependencies
+pip install -r requirements.txt
+```
+
+**Tesseract OCR** must be installed on your OS (not via pip) if you want screenshot scanning.
+
+### Train the models
+
+Run from the project root:
+
+```bash
+python ml_models/url_ml_model.py
+python ml_models/email_ml_model.py
+python ml_models/sms_ml_model.py
+```
+
+This creates `models/url_model.pkl`, `email_model.pkl`, `sms_model.pkl`, `sms_threshold.json`, `url_features.npy` and `url_features_meta.json`. The first URL run extracts features for ~235k URLs and takes a while; later runs reuse the cache.
+
+The current GitHub setup excludes the large `models/url_model.pkl` file. Keep your locally trained copy in `models/` when running the app, or arrange separate hosting/download instructions before asking another user to run the URL detector.
+
+### Configure Flask secret key
+
+Generate a key using:
+
+    python -c "import secrets; print(secrets.token_hex(32))"
+
+Windows CMD:
+
+    set FLASK_SECRET_KEY=[REDACTED]
+
+PowerShell:
+
+    $env:FLASK_SECRET_KEY=[REDACTED]
+
+Linux/macOS:
+
+    export FLASK_SECRET_KEY=[REDACTED]
+
+Never commit your actual secret key.
+
+### Run the app
+
+```bash
+python App.py
+# → http://127.0.0.1:5000/
+```
+
+Enable debug mode with `FLASK_DEBUG=1`. For production, use gunicorn (already in `requirements.txt`):
+
+```bash
+gunicorn App:app
+```
+
+### Optional: grammar signal
+
+Set `GRAMMAR_ENABLED=1` and `pip install language-tool-python` (requires Java). It adds up to 10 rule points to the email score.
+
+### Tests
+
+```bash
+pytest -q
+```
+
+Covers URL feature shape and normalization, hard flags, trusted-domain handling, risk thresholds, score combination, email/SMS rules, the "are you free tonight?" false-positive case and empty-input handling.
+
+---
+
+## 📝 Notes from code review
+
+Things worth knowing, or fixing, if you keep developing this:
+
+1. **Large artifacts.** `url_model.pkl` is ~300 MB and the datasets total ~125 MB. Keep them out of Git (the `.gitignore` already does) or use Git LFS / a release asset.
+2. **`sms_threshold.json` is saved but never read.** `app.py` doesn't use the smishing alert threshold; it relies only on the 0.4/0.6 blend.
+3. **Duplicated URL weights.** `WEIGHTS_URL` in `utils/scoring.py` is unused; the real weights are hard-coded in `_url_rule_score()` in `app.py`. Consider consolidating.
+4. **Unused imports** in `app.py` (`extract_features`, `score_from_points`), and unused legacy helpers `extract_email_features` / `extract_sms_features` in `Features.py`.
+5. **`.gitignore` ignores `models/*.json`**, which hides `url_features_meta.json` and `sms_threshold.json`; fine if intentional.
+6. **`__pycache__/` was included in the zip** and should not be committed.
+7. **Pickle files are not safe to load from untrusted sources.** Only load models you trained yourself.
+8. **Rule coverage is lexical.** Keyword and brand lists are small and fixed, and the trusted-domain list is 26 entries, so unfamiliar legit sites rely entirely on the ML score.
+
+---
+
+
+
+========== requirements.txt ==========
+Flask>=3.0,<4
+pandas>=2.2,<3
+numpy>=1.26,<3
+scikit-learn>=1.4,<2
+joblib>=1.3,<2
+tldextract>=5.1,<6
+Pillow>=10,<12
+pytesseract>=0.3.10,<0.4
+rapidfuzz>=3.9,<4
+scipy>=1.12,<2
+gunicorn>=22,<24
+pytest>=8,<9
+
+
+
+========== static\css\app.css ==========
+/* ==========================================================================
+   PhishSense — app.css
+   Shared component styles for home, url, email, sms, recovery and dashboard.
+   Colours and fonts come from theme.css.
+   ========================================================================== */
+
+/* ---------- Reset and base ---------- */
+*, *::before, *::after { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0;
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--font-sans);
+  font-size: 15px;
+  line-height: 1.55;
+}
+h1, h2, h3, h4, p, ul, ol { margin: 0; }
+ul, ol { padding: 0; list-style: none; }
+a { color: var(--primary); }
+:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+
+/* ---------- Icons (mask-based, take the colour of the text) ---------- */
+.icon {
+  display: inline-block;
+  width: 22px;
+  height: 22px;
+  flex: none;
+  background: currentColor;
+  -webkit-mask: var(--icon) center / contain no-repeat;
+          mask: var(--icon) center / contain no-repeat;
+}
+.icon-link    { --icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1'/%3E%3Cpath d='M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1'/%3E%3C/svg%3E"); }
+.icon-mail    { --icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='3' y='5' width='18' height='14' rx='2'/%3E%3Cpath d='m3 7 9 6 9-6'/%3E%3C/svg%3E"); }
+.icon-sms     { --icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.6A8 8 0 1 1 21 12z'/%3E%3C/svg%3E"); }
+.icon-shield  { --icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 3 4 6v6c0 4.5 3.2 7.6 8 9 4.8-1.4 8-4.5 8-9V6z'/%3E%3Cpath d='m9 12 2 2 4-4'/%3E%3C/svg%3E"); }
+.icon-recover { --icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='12' cy='12' r='9'/%3E%3Ccircle cx='12' cy='12' r='3.5'/%3E%3Cpath d='m5.6 5.6 3.9 3.9m5 5 3.9 3.9m0-12.8-3.9 3.9m-5 5-3.9 3.9'/%3E%3C/svg%3E"); }
+.icon-key     { --icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='8' cy='15' r='4'/%3E%3Cpath d='M11 12l9-9M16 7l3 3'/%3E%3C/svg%3E"); }
+.icon-bank    { --icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 10 12 4l9 6z'/%3E%3Cpath d='M5 10v8m4-8v8m6-8v8m4-8v8M3 20h18'/%3E%3C/svg%3E"); }
+.icon-phone   { --icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='7' y='2.5' width='10' height='19' rx='2'/%3E%3Cpath d='M11 18h2'/%3E%3C/svg%3E"); }
+.icon-laptop  { --icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='4' y='5' width='16' height='11' rx='1.5'/%3E%3Cpath d='M2 19h20'/%3E%3C/svg%3E"); }
+.icon-upload  { --icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 16V4m-5 5 5-5 5 5M4 20h16'/%3E%3C/svg%3E"); }
+.icon-alert   { --icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='12' cy='12' r='9'/%3E%3Cpath d='M12 7.5v5.5m0 3.5v.01'/%3E%3C/svg%3E"); }
+
+/* ---------- Top bar ---------- */
+.topbar { background: var(--bar-bg); color: var(--bar-ink); }
+.topbar-inner {
+  max-width: var(--page-width);
+  margin: 0 auto;
+  padding: 0 var(--gutter);
+  height: 60px;
+  display: flex;
+  align-items: stretch;
+  gap: 32px;
+}
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-right: auto;
+  color: var(--bar-ink-hi);
+  font-size: 17px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  text-decoration: none;
+}
+.brand-mark {
+  width: 28px;
+  height: 28px;
+  border-radius: 6px;
+  background: var(--primary);
+  display: grid;
+  place-items: center;
+}
+.brand-mark::before {
+  content: "";
+  width: 17px;
+  height: 17px;
+  background: #fff;
+  -webkit-mask: var(--icon) center / contain no-repeat;
+          mask: var(--icon) center / contain no-repeat;
+  --icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 3 4 6v6c0 4.5 3.2 7.6 8 9 4.8-1.4 8-4.5 8-9V6z'/%3E%3Cpath d='m9 12 2 2 4-4'/%3E%3C/svg%3E");
+}
+.nav { display: flex; gap: 4px; }
+.nav a {
+  display: flex;
+  align-items: center;
+  padding: 0 14px;
+  border-bottom: 2px solid transparent;
+  color: var(--bar-ink);
+  font-size: 14px;
+  text-decoration: none;
+  transition: color 0.15s, border-color 0.15s;
+}
+.nav a:hover { color: var(--bar-ink-hi); }
+.nav a.active { color: var(--bar-ink-hi); border-bottom-color: var(--bar-accent); }
+.topbar :focus-visible { outline-color: var(--bar-accent); outline-offset: -2px; }
+
+/* ---------- Page frame ---------- */
+.page {
+  flex: 1;
+  width: 100%;
+  max-width: var(--page-width);
+  margin: 0 auto;
+  padding: 40px var(--gutter) 56px;
+}
+.page-head { margin-bottom: 28px; max-width: 640px; }
+.page-head h1 { font-size: 28px; line-height: 1.25; font-weight: 600; letter-spacing: -0.01em; }
+.sub { margin-top: 8px; color: var(--muted); font-size: 16px; }
+
+.site-footer {
+  border-top: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 13px;
+}
+.site-footer div {
+  max-width: var(--page-width);
+  margin: 0 auto;
+  padding: 18px var(--gutter);
+}
+
+/* ---------- Cards and panels ---------- */
+.card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-card);
+  box-shadow: var(--shadow-card);
+  padding: 24px;
+}
+.card h2 { font-size: 16px; font-weight: 600; margin-bottom: 14px; }
+
+/* ---------- Tool pages: form on the left, guidance on the right ---------- */
+.tool-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr);
+  gap: 24px;
+  align-items: start;
+}
+
+.field-label { display: block; margin-bottom: 6px; font-size: 14px; font-weight: 500; }
+input[type="text"], textarea {
+  display: block;
+  width: 100%;
+  background: var(--surface-sunk);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-field);
+  color: var(--ink);
+  padding: 11px 12px;
+  font: inherit;
+  transition: border-color 0.15s, box-shadow 0.15s, background 0.15s;
+}
+input[type="text"] { font-family: var(--font-mono); font-size: 14px; }
+textarea { min-height: 180px; resize: vertical; }
+textarea.short { min-height: 140px; }
+input[type="text"]::placeholder, textarea::placeholder { color: #8a95a3; }
+input[type="text"]:focus, textarea:focus {
+  outline: none;
+  background: var(--surface);
+  border-color: var(--primary);
+  box-shadow: 0 0 0 3px var(--primary-tint);
+}
+
+.upload {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 14px;
+  padding: 12px 14px;
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--radius-field);
+  color: var(--ink-soft);
+  font-size: 14px;
+  cursor: pointer;
+  transition: border-color 0.15s, background 0.15s;
+}
+.upload:hover { border-color: var(--primary); background: var(--primary-tint); }
+.upload:focus-within { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+.upload .icon { width: 18px; height: 18px; color: var(--muted); }
+.upload-name { margin-left: auto; color: var(--muted); font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 45%; }
+.upload input[type="file"] {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+.help { margin-top: 8px; color: var(--muted); font-size: 13px; }
+
+/* ---------- Buttons ---------- */
+button, .btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 10px 18px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-field);
+  background: var(--surface);
+  color: var(--ink);
+  font: inherit;
+  font-weight: 500;
+  text-decoration: none;
+  cursor: pointer;
+  transition: background 0.15s, border-color 0.15s;
+}
+button:hover, .btn:hover { background: var(--surface-sunk); border-color: var(--ink-soft); }
+button[type="submit"], .btn-primary {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: #fff;
+}
+button[type="submit"]:hover, .btn-primary:hover { background: var(--primary-hover); border-color: var(--primary-hover); }
+form button[type="submit"] { width: 100%; margin-top: 18px; padding: 12px 18px; }
+
+/* ---------- Alerts ---------- */
+.alert {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  margin-bottom: 20px;
+  padding: 12px 14px;
+  border: 1px solid #efc2bc;
+  border-left: 4px solid var(--risk-high-fill);
+  border-radius: var(--radius-field);
+  background: var(--risk-high-tint);
+  color: var(--risk-high-ink);
+  font-size: 14px;
+}
+.alert .icon { width: 18px; height: 18px; margin-top: 2px; }
+
+/* ---------- Guidance tips ---------- */
+.tips { display: grid; gap: 0; }
+.tip { padding: 14px 0; border-top: 1px solid var(--border); }
+.tip:first-child { padding-top: 0; border-top: 0; }
+.tip:last-child { padding-bottom: 0; }
+.tip b { display: block; margin-bottom: 2px; font-size: 14px; font-weight: 600; }
+.tip { color: var(--ink-soft); font-size: 14px; line-height: 1.5; }
+
+/* Inline result box (kept from the original input pages) */
+.result-box {
+  margin-top: 20px;
+  padding: 14px 16px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-field);
+  background: var(--surface-sunk);
+}
+.result-text { font-size: 16px; font-weight: 600; }
+.risk-pct { color: var(--muted); font-size: 14px; }
+
+/* Risk colour helpers, used on text */
+.high { color: var(--risk-high-ink); }
+.med  { color: var(--risk-med-ink); }
+.low  { color: var(--risk-low-ink); }
+
+/* ---------- Home ---------- */
+.hero { max-width: 700px; margin-bottom: 36px; }
+.hero h1 { font-size: 36px; line-height: 1.2; font-weight: 600; letter-spacing: -0.015em; }
+.hero .sub { max-width: 560px; }
+
+.tool-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 16px;
+  margin-bottom: 32px;
+}
+.tool-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 20px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-card);
+  box-shadow: var(--shadow-card);
+  color: var(--ink);
+  text-decoration: none;
+  transition: border-color 0.15s;
+}
+.tool-card:hover { border-color: var(--primary); }
+.tool-card .icon-wrap {
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  margin-bottom: 10px;
+  border-radius: var(--radius-field);
+  background: var(--primary-tint);
+  color: var(--primary);
+}
+.tool-card .card-label { font-size: 16px; font-weight: 600; }
+.tool-card .card-desc { color: var(--muted); font-size: 14px; line-height: 1.45; }
+.tool-card.is-recovery .icon-wrap { background: var(--risk-high-tint); color: var(--risk-high-ink); }
+
+.about-box { max-width: 760px; }
+.about-box h2 { margin-bottom: 12px; }
+.about-box li { position: relative; padding-left: 18px; color: var(--ink-soft); }
+.about-box li + li { margin-top: 8px; }
+.about-box li::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 0.65em;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--border-strong);
+}
+
+/* ---------- PhishSense Dashboard  ---------- */
+
+.dashboard-bg {
+    background: #F3F7FC;
+    min-height: 100vh;
+    font-family: "Segoe UI", Arial, sans-serif;
+    color: #0B1F3A;
+}
+
+/* Navbar */
+
+.dashboard-navbar {
+    background: #0B1F3A;
+    padding: 18px 30px;
+    box-shadow: 0 4px 18px rgba(11, 31, 58, 0.15);
+}
+
+.dashboard-navbar .navbar-brand {
+    color: #FFFFFF;
+    font-size: 25px;
+    font-weight: 800;
+    letter-spacing: 0.5px;
+}
+
+.dashboard-navbar .btn-danger {
+    background: #FFFFFF;
+    color: #0B1F3A;
+    border: 1px solid #FFFFFF;
+    border-radius: 8px;
+    padding: 9px 20px;
+    font-weight: 600;
+    transition: 0.25s ease;
+}
+
+.dashboard-navbar .btn-danger:hover {
+    background: #DCE8F7;
+    border-color: #DCE8F7;
+}
+
+/* Dashboard Heading */
+
+.dashboard-title {
+    color: #0B1F3A;
+    font-size: 32px;
+    font-weight: 800;
+    letter-spacing: -0.5px;
+}
+
+.dashboard-subtitle {
+    color: #62748A;
+    font-size: 16px;
+    margin-top: 8px;
+}
+
+/* Scanner Cards */
+
+.scanner-card {
+    background: #FFFFFF;
+    border: 1px solid #DFE8F3;
+    border-radius: 16px;
+    padding: 15px;
+    height: 100%;
+    box-shadow: 0 6px 24px rgba(11, 31, 58, 0.06);
+    transition: transform 0.3s ease,
+                box-shadow 0.3s ease,
+                border-color 0.3s ease;
+}
+
+/* Card Hover */
+
+.scanner-card:hover {
+    transform: translateY(-7px);
+    border-color: #9CBCE4;
+    box-shadow: 0 15px 35px rgba(11, 31, 58, 0.12);
+}
+
+/* Card Headings */
+
+.scanner-card h4 {
+    color: #0B1F3A;
+    font-size: 22px;
+    font-weight: 750;
+    margin-bottom: 15px;
+}
+
+/* Card Description */
+
+.scanner-card p {
+    color: #62748A;
+    font-size: 15px;
+    line-height: 1.7;
+    margin-bottom: 22px;
+}
+
+/* Scanner Buttons */
+
+.scanner-card .btn-primary {
+    background: #2457A7;
+    border: 1px solid #2457A7;
+    color: #FFFFFF;
+    padding: 11px 24px;
+    border-radius: 8px;
+    font-weight: 600;
+    transition: all 0.25s ease;
+}
+
+/* Button Hover */
+
+.scanner-card .btn-primary:hover {
+    background: #0B1F3A;
+    border-color: #0B1F3A;
+    transform: translateY(-2px);
+    box-shadow: 0 6px 15px rgba(36, 87, 167, 0.2);
+}
+
+/* Responsive Design */
+
+@media (max-width: 576px) {
+
+    .dashboard-navbar {
+        padding: 15px 18px;
+    }
+
+    .dashboard-title {
+        font-size: 26px;
+    }
+
+    .scanner-card {
+        padding: 20px;
+    }
+}
+
+/* ---------- Recovery ---------- */
+.recovery-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.3fr);
+  gap: 24px;
+  align-items: start;
+}
+.types { display: grid; gap: 10px; }
+.type-btn {
+  justify-content: flex-start;
+  gap: 12px;
+  width: 100%;
+  padding: 14px 16px;
+  text-align: left;
+}
+.type-btn .icon { color: var(--muted); }
+.type-btn.selected {
+  border-color: var(--primary);
+  background: var(--primary-tint);
+  box-shadow: inset 3px 0 0 var(--primary);
+}
+.type-btn.selected .icon { color: var(--primary); }
+
+.steps { display: grid; gap: 0; }
+.step { display: flex; gap: 14px; padding: 14px 0; border-top: 1px solid var(--border); }
+.step:first-child { padding-top: 0; border-top: 0; }
+.step:last-child { padding-bottom: 0; }
+.step-num {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  background: var(--primary-tint);
+  color: var(--primary);
+  font-size: 13px;
+  font-weight: 600;
+}
+.step-text { padding-top: 2px; color: var(--ink); }
+.empty { color: var(--muted); }
+
+.helpline {
+  margin-top: 20px;
+  padding: 12px 14px;
+  border: 1px solid #efc2bc;
+  border-left: 4px solid var(--risk-high-fill);
+  border-radius: var(--radius-field);
+  background: var(--risk-high-tint);
+  color: var(--risk-high-ink);
+  font-weight: 500;
+}
+.helpline.plain {
+  border-color: var(--border);
+  border-left-color: var(--border-strong);
+  background: var(--surface-sunk);
+  color: var(--ink-soft);
+}
+.helpline a { color: inherit; font-weight: 500; }
+.hidden-form { display: none; }
+
+/* ---------- Scan result (dashboard.html) ---------- */
+.verdict {
+  margin-bottom: 24px;
+  padding: 18px 22px;
+  border: 1px solid var(--border);
+  border-left-width: 6px;
+  border-radius: var(--radius-card);
+  background: var(--surface);
+}
+.verdict.high { border-left-color: var(--risk-high-fill); background: var(--risk-high-tint); }
+.verdict.med  { border-left-color: var(--risk-med-fill);  background: var(--risk-med-tint); }
+.verdict.low  { border-left-color: var(--risk-low-fill);  background: var(--risk-low-tint); }
+.verdict-title { font-size: 22px; font-weight: 600; line-height: 1.3; }
+.verdict .verdict-note { margin-top: 2px; font-size: 15px; font-weight: 500; }
+
+.scan-section {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 24px;
+  align-items: stretch;
+  margin-bottom: 24px;
+}
+.gauge-wrap { display: flex; flex-direction: column; align-items: center; text-align: center; }
+.gauge-wrap canvas { width: 100%; max-width: 320px; height: auto; }
+.pct-display {
+  margin-top: -6px;
+  font-size: 40px;
+  font-weight: 600;
+  line-height: 1.1;
+  font-variant-numeric: tabular-nums;
+}
+.pct-sub { margin-top: 2px; color: var(--muted); font-size: 14px; }
+
+.final-score-box {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 24px;
+  width: 100%;
+  margin-top: 20px;
+  padding-top: 16px;
+  border-top: 1px solid var(--border);
+}
+.final-score-title { color: var(--ink-soft); font-size: 14px; }
+.final-score-value { font-size: 18px; font-weight: 600; font-variant-numeric: tabular-nums; }
+
+.meta { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin-top: 16px; }
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
+  border-radius: var(--radius-pill);
+  font-size: 12.5px;
+  font-weight: 500;
+}
+.badge-low  { background: var(--risk-low-tint);  color: var(--risk-low-ink); }
+.badge-med  { background: var(--risk-med-tint);  color: var(--risk-med-ink); }
+.badge-high { background: var(--risk-high-tint); color: var(--risk-high-ink); }
+
+.ml-risk-wrap { display: flex; flex-direction: column; gap: 22px; }
+.meter-head { display: flex; justify-content: space-between; align-items: baseline; font-size: 14px; font-weight: 500; }
+.meter-head .score { font-size: 20px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.meter { height: 8px; margin-top: 8px; border-radius: var(--radius-pill); background: var(--gauge-track); overflow: hidden; }
+.meter-fill { display: block; height: 100%; border-radius: inherit; }
+.meter-fill.low  { background: var(--risk-low-fill); }
+.meter-fill.med  { background: var(--risk-med-fill); }
+.meter-fill.high { background: var(--risk-high-fill); }
+.meter-note { margin-top: 6px; color: var(--muted); font-size: 13px; }
+.formula {
+  margin-top: auto;
+  padding-top: 16px;
+  border-top: 1px solid var(--border);
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.ml-reasons { margin-bottom: 24px; }
+.ml-reasons li {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 12px 0;
+  border-top: 1px solid var(--border);
+}
+.ml-reasons li:first-child { padding-top: 0; border-top: 0; }
+.ml-reasons li:last-child { padding-bottom: 0; }
+.ml-reasons .points {
+  flex: none;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  background: var(--surface-sunk);
+  border: 1px solid var(--border);
+  color: var(--ink-soft);
+  font-size: 12.5px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+
+.actions { display: flex; flex-wrap: wrap; gap: 12px; }
+
+/* ---------- Responsive ---------- */
+@media (max-width: 900px) {
+  .tool-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 760px) {
+  :root { --gutter: 16px; }
+  .topbar-inner { height: auto; min-height: 56px; flex-wrap: wrap; gap: 0 16px; padding-top: 10px; }
+  .brand { height: 36px; }
+  .nav { width: 100%; overflow-x: auto; margin: 0 calc(var(--gutter) * -1); padding: 0 calc(var(--gutter) - 14px); }
+  .nav a { height: 40px; white-space: nowrap; }
+  .page { padding-top: 28px; }
+  .hero h1 { font-size: 28px; }
+  .page-head h1 { font-size: 24px; }
+  .tool-layout, .recovery-layout, .scan-section { grid-template-columns: minmax(0, 1fr); }
+  .card { padding: 20px; }
+  .actions .btn { flex: 1 1 100%; }
+}
+@media (max-width: 480px) {
+  .tool-grid { grid-template-columns: minmax(0, 1fr); }
+}
+@media (prefers-reduced-motion: reduce) {
+  * { transition: none ; }
+}
+
+/* ----------PHISHSENSE HOME PAGE ----------*/
+
+.index-page {
+    background: #f5f8fc;
+    font-family: Arial, sans-serif;
+    margin: 0;
+    color: #172b4d;
+}
+
+/* Navbar */
+
+.index-navbar {
+    padding: 16px 30px;
+    background: #071b35;
+}
+
+.index-brand {
+    font-size: 24px;
+    font-weight: 700;
+    letter-spacing: 0.5px;
+    color: #ffffff;
+}
+
+.index-navbar .btn-primary {
+    background: #ffffff;
+    color: #071b35;
+    border-color: #ffffff;
+}
+
+.index-navbar .btn-outline-light {
+    background: transparent;
+    color: #ffffff;
+    border-color: #ffffff;
+}
+
+/* Hero Section */
+
+.index-hero {
+    padding: 80px 20px;
+    background: linear-gradient(135deg, #071b35, #123d68);
+    color: white;
+    text-align: center;
+}
+
+.index-hero h1 {
+    font-size: 44px;
+    font-weight: 700;
+    margin-bottom: 20px;
+}
+
+.index-hero p {
+    font-size: 17px;
+    max-width: 700px;
+    margin: 20px auto;
+    line-height: 1.7;
+    color: #d6e2f0;
+}
+
+
+/* Hero Buttons */
+
+.index-hero .btn {
+    padding: 11px 25px;
+    border-radius: 7px;
+    font-weight: 600;
+    transition: 0.2s ease;
+}
+
+.index-hero .btn-primary {
+    background: #ffffff;
+    border-color: #ffffff;
+    color: #071b35;
+}
+
+.index-hero .btn-primary:hover {
+    background: #dceaff;
+    color: #071b35;
+    transform: translateY(-2px);
+}
+
+.index-hero .btn-outline-light {
+    background: #ffffff;
+    color: #071b35;
+    border-color: #ffffff;
+}
+
+.index-hero .btn-outline-light:hover {
+    background: #dceaff;
+    color: #071b35;
+    transform: translateY(-2px);
+}
+
+/* Feature Cards */
+
+.index-info-card {
+    background: #ffffff;
+    border: 1px solid #e3eaf3;
+    border-radius: 12px;
+    padding: 25px;
+    height: 100%;
+    box-shadow: 0 4px 12px rgba(7, 27, 53, 0.05);
+    transition: 0.2s ease;
+}
+
+.index-info-card:hover {
+    transform: translateY(-4px);
+    box-shadow: 0 8px 20px rgba(7, 27, 53, 0.10);
+    border-color: #b9cee8;
+}
+
+.index-info-card h4 {
+    color: #0b2b50;
+    font-weight: 700;
+    margin-bottom: 12px;
+}
+
+.index-info-card p {
+    color: #53657b;
+    line-height: 1.6;
+}
+
+/* Section Heading */
+
+.index-section-title {
+    font-weight: 700;
+    color: #071b35;
+    margin-bottom: 30px;
+}
+
+/* Footer */
+
+.index-footer {
+    background: #071b35;
+    color: #d6e2f0;
+    padding: 22px;
+    text-align: center;
+    margin-top: 40px;
+}
+
+/* Home Responsive */
+
+@media (max-width: 576px) {
+
+    .index-hero {
+        padding: 60px 20px;
+    }
+
+    .index-hero h1 {
+        font-size: 32px;
+    }
+
+    .index-hero p {
+        font-size: 15px;
+    }
+
+    .index-navbar {
+        padding: 14px;
+    }
+
+    .index-info-card {
+        padding: 20px;
+    }
+}
+
+
+/* -----------PHISHSENSE LOGIN PAGE -----------*/
+
+.login-bg {
+    background: linear-gradient(135deg, #071b35, #123d68);
+    min-height: 100vh;
+    font-family: Arial, sans-serif;
+}
+
+/* Login Card */
+
+.login-card {
+    width: 100%;
+    max-width: 420px;
+    border: 1px solid #e3eaf3;
+    border-radius: 12px;
+    background: #ffffff;
+    padding: 30px;
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.15);
+}
+
+/* Login Heading */
+
+.login-title {
+    color: #071b35;
+    font-weight: 700;
+    letter-spacing: 0.3px;
+}
+
+.login-card h4 {
+    color: #53657b;
+    font-weight: 600;
+}
+
+/* Labels */
+
+.login-card .form-label {
+    color: #243b55;
+    font-weight: 600;
+    margin-bottom: 7px;
+}
+
+/* Input Fields */
+
+.login-card .form-control {
+    padding: 11px 13px;
+    border-radius: 7px;
+    border: 1px solid #d5dfeb;
+    background: #f9fbfe;
+    color: #071b35;
+    transition: 0.2s ease;
+}
+
+.login-card .form-control:focus {
+    background: #ffffff;
+    border-color: #174d82;
+    box-shadow: 0 0 0 3px rgba(23, 77, 130, 0.10);
+}
+
+/* Show Password Button */
+
+.login-card .input-group .btn {
+    border-color: #ebf0f5;
+    color: #123d68;
+    font-weight: 600;
+}
+
+.login-card form button[type="submit"] {
+    display: block;
+    visibility: visible;
+    opacity: 1;
+    position: relative;
+    background-color: #0b2b50;
+    color: #ffffff ;
+    border: 1px solid #0b2b50;
+    width: 100%;
+    padding: 12px;
+    margin-top: 15px;
+    border-radius: 7px;
+    font-weight: 600;
+}
+
+.login-card form button[type="submit"]:hover {
+    background-color: #174d82;
+    border-color: #174d82;
+}
+/* Register Link */
+
+.login-card a {
+    color: #174d82;
+    font-weight: 600;
+    text-decoration: none;
+}
+
+.login-card a:hover {
+    color: #071b35;
+    text-decoration: underline;
+}
+
+/* Login Responsive */
+
+@media (max-width: 576px) {
+
+    .login-card {
+        padding: 22px;
+        margin: 15px;
+    }
+}
+
+/*---------- PHISHSENSE REGISTER PAGE---------- */
+
+/* Register Page Background */
+
+body.bg-light:has(.card form) {
+    background: linear-gradient(135deg, #071b35, #123d68) ;
+    min-height: 100vh;
+    font-family: Arial, sans-serif;
+}
+
+/* Register Card */
+
+body.bg-light .card {
+    background: #ffffff;
+    border: 1px solid #e3eaf3;
+    border-radius: 12px;
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.15);
+}
+
+/* Register Heading */
+
+body.bg-light .card h2 {
+    color: #071b35;
+    font-size: 28px;
+    font-weight: 700;
+}
+
+/* Form Labels */
+
+body.bg-light .card label {
+    color: #243b55;
+    font-weight: 600;
+    margin-bottom: 7px;
+}
+
+/* Input Fields */
+
+body.bg-light .card .form-control {
+    padding: 11px 13px;
+    border-radius: 7px;
+    border: 1px solid #d5dfeb;
+    background: #f9fbfe;
+    color: #071b35;
+    transition: 0.2s ease;
+}
+
+body.bg-light .card .form-control:focus {
+    background: #ffffff;
+    border-color: #174d82;
+    box-shadow: 0 0 0 3px rgba(23, 77, 130, 0.10);
+}
+
+/* Register Button */
+
+body.bg-light .card .btn-success {
+    background: #0b2b50;
+    border-color: #0b2b50;
+    padding: 11px;
+    border-radius: 7px;
+    font-weight: 600;
+    transition: 0.2s ease;
+}
+
+body.bg-light .card .btn-success:hover {
+    background: #174d82;
+    border-color: #174d82;
+    transform: translateY(-1px);
+}
+
+/* Login Link */
+
+body.bg-light .card a {
+    color: #174d82;
+    font-weight: 600;
+    text-decoration: none;
+}
+
+body.bg-light .card a:hover {
+    color: #071b35;
+    text-decoration: underline;
+}
+
+/* Responsive */
+
+@media (max-width: 576px) {
+
+    body.bg-light .card {
+        padding: 22px;
+    }
+
+    body.bg-light .card h2 {
+        font-size: 24px;
+    }
+}
+
+
+
+/* PhishSense Result Page */
+
+.result-page {
+    background: #f4f7fc;
+    min-height: 100vh;
+    font-family: 'Segoe UI', Arial, sans-serif;
+}
+
+.result-navbar {
+    background: #101d35;
+    padding: 15px 25px;
+}
+
+.result-navbar .navbar-brand {
+    color: #ffffff;
+    font-size: 23px;
+    font-weight: 700;
+}
+
+.result-card {
+    max-width: 800px;
+    margin: 20px auto;
+    background: #ffffff;
+    border: none;
+    border-radius: 14px;
+    box-shadow: 0 5px 25px rgba(16, 29, 53, 0.09);
+}
+
+.result-card .card-body {
+    padding: 35px;
+}
+
+.result-title {
+    color: #142440;
+    font-size: 28px;
+    font-weight: 700;
+}
+
+.result-subtitle {
+    color: #718096;
+    font-size: 15px;
+}
+
+.result-card h5 {
+    color: #142440;
+    font-weight: 650;
+    margin-bottom: 15px;
+}
+
+.result-card p {
+    color: #4a5568;
+    line-height: 1.7;
+}
+
+.result-input {
+    background: #f5f7fb;
+    border: 1px solid #e2e8f0;
+    border-radius: 9px;
+    padding: 18px;
+    color: #26344d;
+    overflow-wrap: anywhere;
+    white-space: pre-wrap;
+    line-height: 1.7;
+}
+
+.result-reasons {
+    background: #f8faff;
+    border-radius: 9px;
+    padding: 18px 18px 18px 40px;
+}
+
+.result-reasons li {
+    color: #4a5568;
+    margin-bottom: 10px;
+    line-height: 1.6;
+}
+
+/* Risk Progress Bar */
+
+.risk-progress {
+    width: 100%;
+    height: 12px;
+    display: block;
+    appearance: none;
+    -webkit-appearance: none;
+    border: none;
+    border-radius: 20px;
+    overflow: hidden;
+    background: #e8edf5;
+    margin-bottom: 25px;
+}
+
+.risk-progress::-webkit-progress-bar {
+    background: #e8edf5;
+}
+
+.risk-low::-webkit-progress-value {
+    background: #198754;
+}
+
+.risk-medium::-webkit-progress-value {
+    background: #ffc107;
+}
+
+.risk-high::-webkit-progress-value {
+    background: #dc3545;
+}
+
+.risk-low::-moz-progress-bar {
+    background: #198754;
+}
+
+.risk-medium::-moz-progress-bar {
+    background: #ffc107;
+}
+
+.risk-high::-moz-progress-bar {
+    background: #dc3545;
+}
+
+/* Buttons */
+
+.result-buttons {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    margin-top: 25px;
+}
+
+.result-buttons .btn {
+    border-radius: 7px;
+    padding: 10px 18px;
+    font-weight: 500;
+}
+
+.result-date {
+    color: #8491a5;
+    font-size: 13px;
+}
+
+/* Responsive Design */
+
+@media (max-width: 576px) {
+    .result-card .card-body {
+        padding: 22px;
+    }
+
+    .result-title {
+        font-size: 23px;
+    }
+
+    .result-buttons .btn {
+        width: 100%;
+    }
+}
+
+
+
+========== static\css\theme.css ==========
+/* ==========================================================================
+   PhishSense — theme.css
+   Design tokens only. Change colours, fonts and sizing here and every page
+   updates. Component styles live in app.css.
+   ========================================================================== */
+
+@import url("https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap");
+
+:root {
+  /* Typefaces */
+  --font-sans: "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", Roboto, Arial, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+  /* Surfaces */
+  --bg:            #f2f4f7;   /* page background */
+  --surface:       #ffffff;   /* cards, panels */
+  --surface-sunk:  #f7f8fa;   /* inputs, tip tiles */
+  --border:        #dde1e8;
+  --border-strong: #c5cbd5;
+
+  /* Text */
+  --ink:       #17212e;
+  --ink-soft:  #3f4b5b;
+  --muted:     #66727f;
+
+  /* Top bar */
+  --bar-bg:     #0f1b2d;
+  --bar-ink:    #c9d3e0;
+  --bar-ink-hi: #ffffff;
+  --bar-accent: #7fa6ff;
+
+  /* Brand / actions */
+  --primary:       #2b59c3;
+  --primary-hover: #234aa3;
+  --primary-tint:  #e8eefb;
+  --focus-ring:    #2b59c3;
+
+  /* Risk colours: fill = charts and bars, ink = text, tint = backgrounds */
+  --risk-low-fill:  #2f9461;
+  --risk-low-ink:   #1d6b43;
+  --risk-low-tint:  #e6f4ec;
+  --risk-med-fill:  #d9930d;
+  --risk-med-ink:   #8a5a00;
+  --risk-med-tint:  #fdf2dc;
+  --risk-high-fill: #c93a2c;
+  --risk-high-ink:  #a42a1d;
+  --risk-high-tint: #fbe9e6;
+
+  /* Gauge (read by the script in dashboard.html) */
+  --gauge-track: #e3e7ed;
+  --gauge-tick:  #aab3bf;
+  --gauge-label: #66727f;
+  --gauge-needle:#17212e;
+
+  /* Shape and spacing */
+  --radius-card:   8px;
+  --radius-field:  6px;
+  --radius-pill:   999px;
+  --shadow-card:   0 1px 2px rgba(15, 27, 45, 0.05);
+  --page-width:    1080px;
+  --gutter:        24px;
+}
+
+
+
+========== templates\dashboard.html ==========
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+
+    <title>PhishSense Dashboard</title>
+
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css"
+          rel="stylesheet">
+
+    <link href="{{ url_for('static', filename='css/app.css') }}"
+          rel="stylesheet">
+</head>
+
+<body class="dashboard-bg">
+
+
+<nav class="navbar navbar-dark dashboard-navbar px-4">
+    <a class="navbar-brand fw-bold" href="/dashboard">
+        PhishSense
+    </a>
+
+    <div class="d-flex gap-2">
+        <a href="{{ url_for('history') }}"
+          style="background:#FFFFFF; color:#0B1F3A; border:1px solid #FFFFFF;
+          border-radius:8px; padding:9px 20px; font-weight:600;
+          text-decoration:none; display:inline-block;">
+            Scan History
+        <a>
+
+        <a href="{{ url_for('logout') }}"
+           class="btn btn-danger">
+            Logout
+        </a>
+    </div>
+</nav>
+
+
+<div class="container py-5">
+
+    <h2 class="mb-2 dashboard-title">Welcome to PhishSense</h2>
+
+    <p class="dashboard-subtitle mb-4">
+        Phishing Detection and Security Dashboard
+    </p>
+
+    <!-- Scan Result -->
+
+    {% if result %}
+    <div class="card shadow-sm mb-4">
+        <div class="card-body">
+
+            <h4 class="mb-3">Scan Result</h4>
+
+            <p>
+                <strong>Scan Type:</strong>
+                {{ scan_type }}
+            </p>
+
+            <p>
+                <strong>Detection:</strong>
+                {{ result }}
+            </p>
+
+            <p>
+                <strong>Risk Score:</strong>
+                {{ risk_percentage }}%
+            </p>
+
+            <p>
+                <strong>ML Score:</strong>
+                {{ ml_risk }}%
+            </p>
+
+            <p>
+                <strong>Rule Score:</strong>
+                {{ rule_score }}%
+            </p>
+
+            {% if reasons %}
+            <h5 class="mt-3">Detection Reasons</h5>
+
+            <ul>
+                {% for reason in reasons %}
+                <li>{{ reason[0] }}</li>
+                {% endfor %}
+            </ul>
+            {% endif %}
+
+            <a href="{{ back_url }}" class="btn btn-primary">
+                Scan Again
+            </a>
+
+            <a href="{{ url_for('history') }}"
+               class="btn btn-outline-secondary">
+                View History
+            </a>
+
+        </div>
+    </div>
+    {% endif %}
+
+    <!-- Scanner Options -->
+
+    <div class="row g-4">
+
+        <div class="col-md-4">
+            <div class="card scanner-card shadow-sm h-100">
+                <div class="card-body text-center">
+                    <h4>URL Scanner</h4>
+                    <p>Check suspicious website links.</p>
+                    <a href="/url" class="btn btn-primary">
+                        Scan URL
+                    </a>
+                </div>
+            </div>
+        </div>
+
+        <div class="col-md-4">
+            <div class="card scanner-card shadow-sm h-100">
+                <div class="card-body text-center">
+                    <h4>Email Scanner</h4>
+                    <p>Analyze suspicious email content.</p>
+                    <a href="/email" class="btn btn-primary">
+                        Scan Email
+                    </a>
+                </div>
+            </div>
+        </div>
+
+        <div class="col-md-4">
+            <div class="card scanner-card shadow-sm h-100">
+                <div class="card-body text-center">
+                    <h4>SMS Scanner</h4>
+                    <p>Check suspicious SMS messages.</p>
+                    <a href="/sms" class="btn btn-primary">
+                        Scan SMS
+                    </a>
+                </div>
+            </div>
+        </div>
+
+    </div>
+
+</div>
+
+</body>
+</html>
+
+
+========== templates\email.html ==========
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>PhishSense — Email Check</title>
+<!-- Styles: edit static/css/theme.css (colours, fonts) and static/css/app.css (components) -->
+<link rel="stylesheet" href="{{ url_for('static', filename='css/theme.css') }}">
+<link rel="stylesheet" href="{{ url_for('static', filename='css/app.css') }}">
+</head>
+<body>
+<header class="topbar">
+  <div class="topbar-inner">
+    <a class="brand" href="{{ url_for('home') }}"><span class="brand-mark" aria-hidden="true"></span>PhishSense</a>
+    <nav class="nav" aria-label="Main">
+      <a href="{{ url_for('dashboard') }}">Dashboard</a>
+      <a href="{{ url_for('form') }}">URL</a>
+      <a href="{{ url_for('email_check') }}" class="active" aria-current="page">Email</a>
+      <a href="{{ url_for('sms_check') }}">SMS</a>
+      <a href="{{ url_for('recovery') }}">Recovery</a>
+    </nav>
+  </div>
+</header>
+<main class="page">
+  <div class="page-head">
+    <h1>Email phishing check</h1>
+    <p class="sub">Paste email content or upload a screenshot.</p>
+  </div>
+  <div class="tool-layout">
+    <section class="card">
+    {% if error %}
+    <div class="alert" role="alert"><span class="icon icon-alert" aria-hidden="true"></span><span>{{ error }}</span></div>
+    {% endif %}
+      <form method="POST" action="{{ url_for('email_check') }}" enctype="multipart/form-data">
+        <label class="field-label" for="email">Email text</label>
+        <textarea id="email" name="email" placeholder="Paste email body text here...">{{ email_text or '' }}</textarea>
+      <label class="upload" for="screenshot">
+        <span class="icon icon-upload" aria-hidden="true"></span>
+        <span>Upload screenshot (optional)</span>
+        <span class="upload-name" id="upload-name"></span>
+        <input type="file" id="screenshot" name="screenshot" accept="image/*">
+      </label>
+      <p class="help">PNG, JPG or WEBP, up to 5 MB. Text is read from the image automatically.</p>
+        <button type="submit">Analyse Email</button>
+      </form>
+      {% if result %}
+      <div class="result-box">
+        <div class="result-text {% if 'High' in result %}high{% elif 'Medium' in result %}med{% else %}low{% endif %}">{{ result }}</div>
+        <div class="risk-pct">Risk Score: {{ email_risk_percentage }}%</div>
+      </div>
+      {% endif %}
+    </section>
+    <aside class="card">
+      <h2>What to look for</h2>
+      <div class="tips">
+        <div class="tip"><b>Urgency tactics</b>Phrases like &quot;act now&quot; or &quot;within 24 hours&quot; pressure users to skip thinking.</div>
+        <div class="tip"><b>Grammar errors</b>Phishing mails have awkward phrasing or multiple spelling mistakes.</div>
+        <div class="tip"><b>Info harvesting</b>Legit banks never ask for OTP, CVV, or passwords via email.</div>
+        <div class="tip"><b>Suspicious TLDs</b>Links ending in .xyz, .tk or .gq are common in phishing campaigns.</div>
+      </div>
+    </aside>
+  </div>
+</main>
+<script>
+var shot = document.getElementById('screenshot');
+if (shot) shot.addEventListener('change', function () {
+  document.getElementById('upload-name').textContent = shot.files.length ? shot.files[0].name : '';
+});
+</script>
+</body>
+</html>
+
+
+
+========== templates\history.html ==========
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+
+    <title>PhishSense | Scan History</title>
+
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css"
+          rel="stylesheet">
+
+    <link href="{{ url_for('static', filename='css/app.css') }}"
+          rel="stylesheet">
+</head>
+
+<body class="bg-light">
+
+<div class="container mt-5">
+
+    <div class="d-flex justify-content-between align-items-center mb-4">
+        <h2>Scan History</h2>
+
+        <a href="{{ url_for('dashboard') }}"
+           class="btn btn-primary">
+            Dashboard
+        </a>
+    </div>
+
+    <div class="card shadow p-3">
+
+        {% if scans %}
+
+        <div class="table-responsive">
+
+            <table class="table table-bordered table-striped align-middle">
+
+                <thead class="table-dark">
+                    <tr>
+                        <th>Scan Type</th>
+                        <th>Input</th>
+                        <th>Risk</th>
+                        <th>Risk %</th>
+                        <th>Reasons</th>
+                        <th>Date</th>
+                        <th>Action</th>
+                    </tr>
+                </thead>
+
+                <tbody>
+
+                    {% for scan in scans %}
+
+                    <tr>
+                        <td>{{ scan.scan_type }}</td>
+
+                        <td>
+                            {{ scan.input_text[:100] }}
+                            {% if scan.input_text|length > 100 %}...{% endif %}
+                        </td>
+
+                        <td>
+                            {% if scan.risk_label == 'Low' %}
+                                <span class="badge bg-success">Low</span>
+                            {% elif scan.risk_label == 'Medium' %}
+                                <span class="badge bg-warning text-dark">Medium</span>
+                            {% else %}
+                                <span class="badge bg-danger">High</span>
+                            {% endif %}
+                        </td>
+
+                        <td>{{ "%.2f"|format(scan.risk_percentage) }}%</td>
+
+                        <td>{{ scan.reasons }}</td>
+
+                        <td>{{ scan.created_at }}</td>
+
+                        <td>
+                            <a href="{{ url_for('scan_result', scan_id=scan.id) }}"
+                               class="btn btn-sm btn-outline-primary">
+                                View Result
+                            </a>
+                        </td>
+                    </tr>
+
+                    {% endfor %}
+
+                </tbody>
+
+            </table>
+
+        </div>
+
+        {% else %}
+
+        <p class="text-center text-muted">
+            No scan history available yet.
+        </p>
+
+        {% endif %}
+
+    </div>
+
+</div>
+
+</body>
+</html>
+
+
+
+========== templates\home.html ==========
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+
+    <title>PhishSense | Phishing Awareness</title>
+
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css"
+          rel="stylesheet">
+
+    <link href="{{ url_for('static', filename='css/app.css') }}"
+          rel="stylesheet">
+</head>
+
+<body class="index-page">
+
+<!-- NAVBAR -->
+<nav class="navbar navbar-dark bg-dark index-navbar">
+    <div class="container">
+
+        <a class="navbar-brand index-brand" href="/">
+            PhishSense
+        </a>
+
+        <div>
+            <a href="{{ url_for('login') }}" class="btn btn-outline-light me-2">
+                Login
+            </a>
+
+            <a href="{{ url_for('register') }}" class="btn btn-primary">
+                Register
+            </a>
+        </div>
+
+    </div>
+</nav>
+
+<!-- HERO SECTION -->
+<section class="index-hero">
+
+    <div class="container">
+
+        <h1>Stay Safe from Phishing</h1>
+
+        <p>
+            PhishSense is a phishing detection application designed to help
+            users identify suspicious URLs, emails, and SMS messages.
+            Protect yourself from online scams and learn to recognize
+            phishing threats.
+        </p>
+
+        <div class="mt-4">
+
+            <a href="{{ url_for('login') }}" class="btn btn-primary btn-lg me-2">
+                Login
+            </a>
+
+            <a href="{{ url_for('register') }}" class="btn btn-outline-light btn-lg">
+                Get Started
+            </a>
+
+        </div>
+
+    </div>
+
+</section>
+
+<!-- ABOUT PHISHING -->
+<div class="container py-5">
+
+    <h2 class="index-section-title text-center mb-4">
+        About Phishing Detection
+    </h2>
+
+    <!-- DETECTION FEATURES -->
+    <div class="row g-4">
+
+        <div class="col-md-4">
+            <div class="index-info-card bg-white">
+
+                <h4>URL Detection</h4>
+
+                <p>
+                    Check suspicious website links and identify
+                    potential phishing URLs using the detection system.
+                </p>
+
+            </div>
+        </div>
+
+        <div class="col-md-4">
+            <div class="index-info-card bg-white">
+
+                <h4>Email Detection</h4>
+
+                <p>
+                    Analyze email content to help identify phishing
+                    messages and suspicious activity.
+                </p>
+
+            </div>
+        </div>
+
+        <div class="col-md-4">
+            <div class="index-info-card bg-white">
+
+                <h4>SMS Detection</h4>
+
+                <p>
+                    Check suspicious SMS messages that may contain
+                    scam links or phishing attempts.
+                </p>
+
+            </div>
+        </div>
+
+    </div>
+
+</div>
+
+<!-- FOOTER -->
+<footer class="index-footer">
+
+    <p class="mb-0">
+        PhishSense | Phishing Awareness & Detection
+    </p>
+
+</footer>
+
+</body>
+</html>
+
+
+
+========== templates\login.html ==========
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+
+    <title>PhishSense Login</title>
+
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css"
+          rel="stylesheet">
+
+    <link href="{{ url_for('static', filename='css/app.css') }}"
+          rel="stylesheet">
+</head>
+
+<body class="login-bg">
+
+<div class="container d-flex justify-content-center align-items-center min-vh-100">
+
+    <div class="card login-card shadow p-4">
+
+        <h2 class="text-center mb-3 login-title">PhishSense</h2>
+        <h4 class="text-center mb-4">Login</h4>
+
+        {% with messages = get_flashed_messages(with_categories=true) %}
+            {% for category, message in messages %}
+                <div class="alert alert-{{ 'danger' if category == 'error' else category }}">
+                    {{ message }}
+                </div>
+            {% endfor %}
+        {% endwith %}
+
+        <form method="POST">
+
+            <div class="mb-3">
+                <label class="form-label">Username or Email</label>
+
+                <input type="text"
+                       name="identity"
+                       class="form-control"
+                       placeholder="Enter username or email"
+                       required>
+            </div>
+
+            <div class="mb-3">
+                <label class="form-label">Password</label>
+
+                <div class="input-group">
+                    <input type="password"
+                           name="password"
+                           id="password"
+                           class="form-control"
+                           placeholder="Enter password"
+                           required>
+
+                    <button type="button"
+                            class="btn btn-outline-secondary"
+                            id="toggleBtn"
+                            onclick="togglePassword()">
+                        Show
+                    </button>
+                </div>
+            </div>
+
+            <button type="submit" class="btn btn-primary w-100 login-btn">
+                Login
+            </button>
+
+        </form>
+
+        <p class="text-center mt-3">
+            Don't have an account?
+            <a href="{{ url_for('register') }}">Register</a>
+        </p>
+
+    </div>
+</div>
+
+<script>
+function togglePassword() {
+    const password = [REDACTED]
+    const toggleBtn = document.getElementById("toggleBtn");
+
+    if (password.type === [REDACTED]
+        password.type = [REDACTED]
+        toggleBtn.textContent = "Hide";
+    } else {
+        password.type = [REDACTED]
+        toggleBtn.textContent = "Show";
+    }
+}
+</script>
+
+</body>
+</html>
+
+
+========== templates\recovery.html ==========
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>PhishSense — Recovery</title>
+<!-- Styles: edit static/css/theme.css (colours, fonts) and static/css/app.css (components) -->
+<link rel="stylesheet" href="{{ url_for('static', filename='css/theme.css') }}">
+<link rel="stylesheet" href="{{ url_for('static', filename='css/app.css') }}">
+</head>
+<body>
+<header class="topbar">
+  <div class="topbar-inner">
+    <a class="brand" href="{{ url_for('home') }}"><span class="brand-mark" aria-hidden="true"></span>PhishSense</a>
+     <nav class="nav" aria-label="Main">
+       <a href="{{ url_for('dashboard') }}">Dashboard</a>
+       <a href="{{ url_for('form') }}">URL</a>
+       <a href="{{ url_for('email_check') }}">Email</a>
+       <a href="{{ url_for('sms_check') }}">SMS</a>
+       <a href="{{ url_for('recovery') }}" class="active" aria-current="page">Recovery</a>
+     </nav>
+  </div>
+</header>
+<main class="page">
+  <div class="page-head">
+    <h1>Incident recovery</h1>
+    <p class="sub">Select what was compromised to get immediate action steps.</p>
+  </div>
+  <div class="recovery-layout">
+    <section class="types" aria-label="Incident type">
+        <button type="button" class="type-btn {% if recovery_type=='password' %}selected{% endif %}" onclick="submit_type('password')"><span class="icon icon-key" aria-hidden=[REDACTED]
+        <button type="button" class="type-btn {% if recovery_type=='bank' %}selected{% endif %}" onclick="submit_type('bank')"><span class="icon icon-bank" aria-hidden="true"></span>Bank details</button>
+        <button type="button" class="type-btn {% if recovery_type=='otp' %}selected{% endif %}" onclick="submit_type('otp')"><span class="icon icon-phone" aria-hidden="true"></span>OTP shared</button>
+        <button type="button" class="type-btn {% if recovery_type=='device' %}selected{% endif %}" onclick="submit_type('device')"><span class="icon icon-laptop" aria-hidden="true"></span>Device hacked</button>
+    </section>
+
+    <section class="card steps-card">
+      {% if steps %}
+      <h2>What to do now</h2>
+      <div class="steps">
+        {% for step in steps %}
+        <div class="step">
+          <div class="step-num">{{ loop.index }}</div>
+          <div class="step-text">{{ step }}</div>
+        </div>
+        {% endfor %}
+      </div>
+      {% if recovery_type == 'bank' %}
+      <div class="helpline">Cyber Crime Helpline: 1930. Call immediately.</div>
+      {% endif %}
+      {% else %}
+      <div class="empty">Select an incident type to see recovery steps.</div>
+      {% endif %}
+    </section>
+  </div>
+
+  <form method="POST" id="rform" class="hidden-form" action="{{ url_for('recovery') }}">
+    <input type="hidden" name="type" id="rtype">
+  </form>
+
+  <div class="helpline plain">
+    <a href="https://cybercrime.gov.in" target="_blank" rel="noopener">Report to the Cybercrime Portal</a>
+  </div>
+</main>
+<script>
+function submit_type(t){document.getElementById('rtype').value=t;document.getElementById('rform').submit()}
+</script>
+<footer class="site-footer"><div>&copy; 2026 PhishSense</div></footer>
+</body>
+</html>
+
+
+
+========== templates\register.html ==========
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>PhishSense Register</title>
+
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css"
+          rel="stylesheet">
+
+    <link href="{{ url_for('static', filename='css/app.css') }}"
+          rel="stylesheet">
+</head>
+<body class="bg-light">
+
+<div class="container mt-5">
+    <div class="row justify-content-center">
+        <div class="col-md-5">
+            <div class="card shadow p-4">
+
+                <h2 class="text-center mb-4">Create Account</h2>
+
+                {% with messages = get_flashed_messages(with_categories=true) %}
+                    {% for category, message in messages %}
+                        <div class="alert alert-info">{{ message }}</div>
+                    {% endfor %}
+                {% endwith %}
+
+                <form method="POST">
+
+                    <div class="mb-3">
+                        <label>Username</label>
+                        <input type="text" name="username"
+                               class="form-control" required>
+                    </div>
+
+                    <div class="mb-3">
+                        <label>Email</label>
+                        <input type="email" name="email"
+                               class="form-control" required>
+                    </div>
+
+                    <div class="mb-3">
+                        <label>Password</label>
+                        <input type="password" name=[REDACTED]
+                               class="form-control" required>
+                    </div>
+
+                    <div class="mb-3">
+                        <label>Confirm Password</label>
+                        <input type="password" name=[REDACTED]
+                               class="form-control" required>
+                    </div>
+
+                    <button type="submit" class="btn btn-success w-100">
+                        Register
+                    </button>
+
+                </form>
+
+                <p class="text-center mt-3">
+                    Already have an account?
+                    <a href="{{ url_for('login') }}">Login</a>
+                </p>
+
+            </div>
+        </div>
+    </div>
+</div>
+
+</body>
+</html>
+
+
+
+========== templates\result.html ==========
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+
+    <title>Scan Result | PhishSense</title>
+
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css"
+          rel="stylesheet">
+
+    <link href="{{ url_for('static', filename='css/app.css') }}"
+          rel="stylesheet">
+</head>
+
+<body class="result-page">
+
+<!-- Navbar -->
+<nav class="navbar navbar-dark result-navbar px-4">
+
+    <a class="navbar-brand fw-bold"
+       href="{{ url_for('dashboard') }}">
+        PhishSense
+    </a>
+
+    <a href="{{ url_for('logout') }}"
+       class="btn btn-danger">
+        Logout
+    </a>
+
+</nav>
+
+<!-- Main Content -->
+<div class="container py-5">
+
+    <div class="card result-card">
+
+        <div class="card-body">
+
+            <h2 class="result-title mb-3">
+                Scan Analysis Result
+            </h2>
+
+            <p class="result-subtitle">
+                Your scan has been completed successfully.
+            </p>
+
+            <hr>
+
+            <!-- Scan Information -->
+
+            <p>
+                <strong>Scan Type:</strong>
+                {{ scan.scan_type }}
+            </p>
+
+            <p>
+                <strong>Detection:</strong>
+
+                {% if scan.risk_label == 'Low' %}
+                    <span class="text-success fw-bold">Low Risk</span>
+                {% elif scan.risk_label == 'Medium' %}
+                    <span class="text-warning fw-bold">Medium Risk</span>
+                {% else %}
+                    <span class="text-danger fw-bold">High Risk</span>
+                {% endif %}
+            </p>
+
+            <p>
+                <strong>Risk Score:</strong>
+                {{ "%.2f"|format(scan.risk_percentage) }}%
+            </p>
+
+            <!-- Risk Progress -->
+
+            <progress
+                class="risk-progress
+                {% if scan.risk_label == 'Low' %}risk-low
+                {% elif scan.risk_label == 'Medium' %}risk-medium
+                {% else %}risk-high{% endif %}"
+                value="{{ scan.risk_percentage }}"
+                max="100">
+            </progress>
+
+            <!-- Scanned Input -->
+
+            <h5>Scanned Input</h5>
+
+            <div class="result-input mb-4">
+                {{ scan.input_text }}
+            </div>
+
+            <!-- Detection Reasons -->
+
+            <h5>Detection Reasons</h5>
+
+            {% if reasons %}
+
+                <ul class="result-reasons">
+
+                    {% for reason in reasons %}
+                        <li>{{ reason }}</li>
+                    {% endfor %}
+
+                </ul>
+
+            {% else %}
+
+                <p class="text-muted">
+                    No specific detection reasons recorded.
+                </p>
+
+            {% endif %}
+
+            <hr>
+
+            <!-- Scan Date -->
+
+            <p class="result-date">
+                Scan Date: {{ scan.created_at }}
+            </p>
+
+            <!-- Action Buttons -->
+
+            <div class="result-buttons">
+
+                <a href="{{ url_for('dashboard') }}"
+                   class="btn btn-primary">
+                    Dashboard
+                </a>
+
+                <a href="{{ url_for('history') }}"
+                   class="btn btn-outline-secondary">
+                    Scan History
+                </a>
+
+                {% if scan.scan_type == 'Email' %}
+
+                    <a href="{{ url_for('email_check') }}"
+                       class="btn btn-outline-primary">
+                        Scan Again
+                    </a>
+
+                {% elif scan.scan_type == 'URL' %}
+
+                    <a href="{{ url_for('form') }}"
+                       class="btn btn-outline-primary">
+                        Scan Again
+                    </a>
+
+                {% elif scan.scan_type == 'SMS' %}
+
+                    <a href="{{ url_for('sms_check') }}"
+                       class="btn btn-outline-primary">
+                        Scan Again
+                    </a>
+
+                {% endif %}
+
+            </div>
+
+        </div>
+    </div>
+</div>
+
+</body>
+</html>
+
+
+
+========== templates\sms.html ==========
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>PhishSense — SMS Check</title>
+<!-- Styles: edit static/css/theme.css (colours, fonts) and static/css/app.css (components) -->
+<link rel="stylesheet" href="{{ url_for('static', filename='css/theme.css') }}">
+<link rel="stylesheet" href="{{ url_for('static', filename='css/app.css') }}">
+</head>
+<body>
+<header class="topbar">
+  <div class="topbar-inner">
+    <a class="brand" href="{{ url_for('home') }}"><span class="brand-mark" aria-hidden="true"></span>PhishSense</a>
+    <nav class="nav" aria-label="Main">
+       <a href="{{ url_for('dashboard') }}">Dashboard</a>
+       <a href="{{ url_for('form') }}">URL</a>
+       <a href="{{ url_for('email_check') }}">Email</a>
+       <a href="{{ url_for('sms_check') }}" class="active" aria-current="page">SMS</a>
+       <a href="{{ url_for('recovery') }}">Recovery</a>
+    </nav>
+  </div>
+</header>
+<main class="page">
+  <div class="page-head">
+    <h1>SMS phishing check</h1>
+    <p class="sub">Paste SMS text or upload a screenshot to scan.</p>
+  </div>
+  <div class="tool-layout">
+    <section class="card">
+    {% if error %}
+    <div class="alert" role="alert"><span class="icon icon-alert" aria-hidden="true"></span><span>{{ error }}</span></div>
+    {% endif %}
+      <form method="POST" action="{{ url_for('sms_check') }}" enctype="multipart/form-data">
+        <label class="field-label" for="sms">Message text</label>
+        <textarea id="sms" name="sms" class="short" placeholder="Paste SMS content here...">{{ sms or '' }}</textarea>
+      <label class="upload" for="screenshot">
+        <span class="icon icon-upload" aria-hidden="true"></span>
+        <span>Upload SMS screenshot (optional)</span>
+        <span class="upload-name" id="upload-name"></span>
+        <input type="file" id="screenshot" name="screenshot" accept="image/*">
+      </label>
+      <p class="help">PNG, JPG or WEBP, up to 5 MB. Text is read from the image automatically.</p>
+        <button type="submit">Analyse SMS</button>
+      </form>
+      {% if result %}
+      <div class="result-box">
+        <div class="result-text {% if 'High' in result %}high{% elif 'Medium' in result %}med{% else %}low{% endif %}">{{ result }}</div>
+        <div class="risk-pct">Risk Score: {{ risk_percentage }}%</div>
+      </div>
+      {% endif %}
+    </section>
+    <aside class="card">
+      <h2>What to look for</h2>
+      <div class="tips">
+        <div class="tip"><b>Short links</b>bit.ly or tinyurl in SMS hide dangerous destinations from plain sight.</div>
+        <div class="tip"><b>Prize scams</b>&quot;You've won a free gift&quot; is a classic smishing opener. Ignore and delete.</div>
+        <div class="tip"><b>OTP requests</b>No real service asks you to share an OTP you just received via SMS.</div>
+        <div class="tip"><b>ALL CAPS alarm</b>Screaming text is a pressure tactic used to bypass rational thinking.</div>
+      </div>
+    </aside>
+  </div>
+</main>
+<script>
+var shot = document.getElementById('screenshot');
+if (shot) shot.addEventListener('change', function () {
+  document.getElementById('upload-name').textContent = shot.files.length ? shot.files[0].name : '';
+});
+</script>
+</body>
+</html>
+
+
+
+========== templates\url.html ==========
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+
+<title>PhishSense - URL Check</title>
+
+<link rel="stylesheet" href="{{ url_for('static', filename='css/theme.css') }}">
+<link rel="stylesheet" href="{{ url_for('static', filename='css/app.css') }}">
+</head>
+
+<body>
+
+<header class="topbar">
+    <div class="topbar-inner">
+
+        <a class="brand" href="{{ url_for('home') }}">
+            <span class="brand-mark" aria-hidden="true"></span>
+            PhishSense
+        </a>
+
+       <nav class="nav" aria-label="Main">
+        <a href="{{ url_for('dashboard') }}">Dashboard</a>
+        <a href="{{ url_for('form') }}" class="active" aria-current="page">URL</a>
+        <a href="{{ url_for('email_check') }}">Email</a>
+        <a href="{{ url_for('sms_check') }}">SMS</a>
+        <a href="{{ url_for('recovery') }}">Recovery</a>
+       </nav>
+    </div>
+</header>
+
+<main class="page">
+
+    <div class="page-head">
+        <h1>URL phishing check</h1>
+        <p class="sub">Paste a suspicious link to analyse its risk level.</p>
+    </div>
+
+    <div class="tool-layout">
+
+        <section class="card">
+
+            {% if error %}
+            <div class="alert" role="alert">
+                <span class="icon icon-alert" aria-hidden="true"></span>
+                <span>{{ error }}</span>
+            </div>
+            {% endif %}
+
+            <form method="POST" action="{{ url_for('form') }}">
+
+                <label class="field-label" for="url">
+                    Link to check
+                </label>
+
+                <input type="text"
+                       id="url"
+                       name="url"
+                       value="{{ url or '' }}"
+                       placeholder="https://example.com"
+                       autocomplete="off"
+                       spellcheck="false"
+                       required>
+
+                <button type="submit">
+                    Analyse URL
+                </button>
+
+            </form>
+
+            <!-- Scan Result -->
+
+            {% if result %}
+            <div class="mt-4">
+
+                <h2>Scan Result</h2>
+
+                <p>
+                    <strong>Detection:</strong>
+                    {{ result }}
+                </p>
+
+                <p>
+                    <strong>Risk Score:</strong>
+                    {{ risk_percentage }}%
+                </p>
+
+                <p>
+                    <strong>ML Score:</strong>
+                    {{ ml_risk }}%
+                </p>
+
+                <p>
+                    <strong>Rule Score:</strong>
+                    {{ rule_score }}%
+                </p>
+
+                {% if reasons %}
+                <h3>Detection Reasons</h3>
+
+                <ul>
+                    {% for reason in reasons %}
+                    <li>{{ reason[0] }}</li>
+                    {% endfor %}
+                </ul>
+                {% endif %}
+
+                <a href="{{ url_for('form') }}" class="btn">
+                    Scan Another URL
+                </a>
+
+                <a href="{{ url_for('history') }}" class="btn">
+                    View History
+                </a>
+
+            </div>
+            {% endif %}
+
+        </section>
+
+        <aside class="card">
+
+            <h2>What to look for</h2>
+
+            <div class="tips">
+
+                <div class="tip">
+                    <b>Fake subdomains</b>
+                    Attackers embed trusted names as subdomains, e.g. paypal.evil.com.
+                </div>
+
+                <div class="tip">
+                    <b>Misspelled domains</b>
+                    Subtle typos like g00gle.com or arnazon.com trick users at a glance.
+                </div>
+
+                <div class="tip">
+                    <b>IP address links</b>
+                    Legit sites don't use raw IPs like http://192.168.1.1/login.
+                </div>
+
+                <div class="tip">
+                    <b>Excessive slashes</b>
+                    URLs with 5+ slashes or double slashes hide the real destination.
+                </div>
+
+            </div>
+
+        </aside>
+
+    </div>
+
+</main>
+
+</body>
+</html>
+
+
+========== tests\test_detection.py ==========
+
+import pytest
+
+from utils.Features import analyze_url
+from utils.scoring import combine, risk_label
+from utils.text_rules import email_rules, sms_rules
+
+
+def test_url_feature_count_and_normalization():
+    info = analyze_url(
+        "github.com/user/repo/blob/main/README.md"
+    )
+
+    assert info["features"].shape == (36,)
+    assert info["registered_domain"] == "github.com"
+    assert info["trusted"] is True
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://192.168.1.10/bank/login.php",
+        "https://google.com@evil.top/login",
+        "http://paypa1.com/verify",
+        "https://xn--pypal-4ve.com",
+    ],
+)
+def test_url_hard_flags(url):
+    info = analyze_url(url)
+
+    assert info["hard_flags"]
+
+
+def test_trusted_deep_url_is_trusted():
+    info = analyze_url(
+        "https://mail.google.com/mail/u/0/"
+    )
+
+    assert info["trusted"] is True
+    assert not info["hard_flags"]
+
+
+def test_risk_thresholds():
+    assert risk_label(29.99) == "Low"
+    assert risk_label(30) == "Medium"
+    assert risk_label(59.99) == "Medium"
+    assert risk_label(60) == "High"
+
+
+def test_combined_score():
+    assert combine(100, 0) == pytest.approx(40)
+    assert combine(0, 100) == pytest.approx(60)
+
+
+def test_email_rules():
+    points, reasons, flags = email_rules(
+        "Your account is suspended, verify immediately "
+        "http://x.tk/login enter password"
+    )
+
+    assert points > 0
+    assert reasons
+    assert flags
+
+
+def test_sms_rules_no_free_now_false_positive():
+    points, reasons, flags = sms_rules(
+        "Hi, are you free tonight?"
+    )
+
+    assert points < 30
+    assert not any(
+        "free" in text.lower()
+        for text, _ in reasons
+    )
+
+
+def test_sms_otp_rule():
+    points, reasons, flags = sms_rules(
+        "Dear customer your SBI KYC expires today, "
+        "click http://bit.ly/abc and share OTP"
+    )
+
+    assert "otp request" in flags
+    assert points >= 30
+
+
+def test_empty_inputs_rejected():
+    with pytest.raises(ValueError):
+        analyze_url("")
+
+
+
+========== utils\brands.py ==========
+
+BRANDS = {
+"paypal": {"paypal.com"},
+"google": {"google.com"},
+"microsoft": {"microsoft.com", "live.com", "office.com"},
+"apple": {"apple.com"},
+"amazon": {"amazon.com", "amazon.in"},
+"facebook": {"facebook.com"},
+"instagram": {"instagram.com"},
+"netflix": {"netflix.com"},
+"sbi": {"sbi.co.in", "onlinesbi.sbi"},
+"hdfc": {"hdfcbank.com"},
+"icici": {"icicibank.com"},
+"axis": {"axisbank.com"},
+"paytm": {"paytm.com"},
+"phonepe": {"phonepe.com"},
+"gpay": {"google.com"},
+"upi": {"npci.org.in"},
+"npci": {"npci.org.in"},
+"irctc": {"irctc.co.in"},
+"flipkart": {"flipkart.com"},
+"whatsapp": {"whatsapp.com"},
+"linkedin": {"linkedin.com"},
+"github": {"github.com"},
+"dropbox": {"dropbox.com"},
+"dhl": {"dhl.com"},
+"fedex": {"fedex.com"},
+}
+
+TRUSTED_DOMAINS = {
+"google.com",
+"github.com",
+"microsoft.com",
+"live.com",
+"office.com",
+"apple.com",
+"amazon.com",
+"amazon.in",
+"facebook.com",
+"instagram.com",
+"netflix.com",
+"sbi.co.in",
+"onlinesbi.sbi",
+"hdfcbank.com",
+"icicibank.com",
+"axisbank.com",
+"paytm.com",
+"phonepe.com",
+"npci.org.in",
+"irctc.co.in",
+"flipkart.com",
+"whatsapp.com",
+"linkedin.com",
+"dropbox.com",
+"dhl.com",
+"fedex.com",
+}
+
+SUSPICIOUS_TLDS = {
+"xyz",
+"top",
+"tk",
+"gq",
+"ml",
+"cf",
+"ga",
+"click",
+"zip",
+"work",
+"support",
+"rest",
+"country",
+"buzz",
+}
+
+SHORTENERS = {
+"bit.ly",
+"tinyurl.com",
+"goo.gl",
+"t.co",
+"is.gd",
+"cutt.ly",
+"rb.gy",
+"ow\.ly",
+"tiny.cc",
+"shorturl.at",
+}
+
+CREDENTIAL_KEYWORDS = {
+"login",
+"signin",
+"verify",
+"secure",
+"account",
+"update",
+"confirm",
+"wallet",
+"bank",
+"otp",
+"password",
+"kyc",
+"refund",
+"reward",
+}
+
+EMAIL_SUSPICIOUS_WORDS = {
+"urgent",
+"verify",
+"login",
+"password",
+"bank",
+"account",
+"click",
+"update",
+"confirm",
+"suspend",
+"security alert",
+}
+
+EMAIL_URGENCY_PHRASES = {
+"immediately",
+"act now",
+"limited time",
+"within 24 hours",
+"suspended",
+}
+
+EMAIL_INFO_REQUESTS = {
+"enter password",
+"send otp",
+"share otp",
+"credit card",
+"debit card",
+"cvv",
+"pin",
+}
+
+SMS_KEYWORDS = {
+"urgent",
+"verify",
+"update",
+"click",
+"login",
+"bank",
+"account",
+"suspended",
+"winner",
+"free",
+"prize",
+"otp",
+"kyc",
+"pan",
+"aadhaar",
+"upi",
+"refund",
+"reward",
+"fastag",
+}
+
+SMS_URGENCY_PHRASES = {
+"immediately",
+"now",
+"within 24 hours",
+"act fast",
+"today",
+}
+
+FAKE_PATTERNS = {
+"secure-login",
+"verify-account",
+"update-info",
+}
+
+INDIAN_PHISHING_PHRASES = (
+"electricity bill",
+"bill disconnect",
+"parcel held",
+"courier held",
+"refund",
+"reward points",
+"download apk",
+"remote access",
+"anydesk",
+"teamviewer",
+)
+
+SUSPICIOUS_EXTENSIONS = {
+".exe",
+".scr",
+".js",
+".iso",
+".zip",
+".html",
+".apk",
+}
+
+
+
+========== utils\Features.py ==========
+from __future__ import annotations
+
+import ipaddress
+import math
+import re
+from urllib.parse import urlparse
+
+import numpy as np
+import tldextract
+from rapidfuzz.fuzz import ratio
+
+from utils.brands import (
+    BRANDS,
+    CREDENTIAL_KEYWORDS,
+    SHORTENERS,
+    SUSPICIOUS_EXTENSIONS,
+    SUSPICIOUS_TLDS,
+    TRUSTED_DOMAINS,
+)
+
+
+_TLD_EXTRACT = tldextract.TLDExtract(
+    suffix_list_urls=None
+)
+
+_URL_SCHEME_RE = re.compile(
+    r"^[a-zA-Z][a-zA-Z0-9+.-]*://"
+)
+
+_TOKEN_RE = [REDACTED]
+    r"[A-Za-z0-9]+"
+)
+
+
+def normalize_url(url: str) -> str:
+    """Return a parseable URL without changing host/path semantics."""
+    value = (url or "").strip()
+
+    if not value:
+        return ""
+
+    if _URL_SCHEME_RE.match(value):
+        return value
+
+    return "http://" + value
+
+
+def _registered_domain(host: str) -> str:
+    ext = _TLD_EXTRACT(host or "")
+
+    return (
+        getattr(
+            ext,
+            "top_domain_under_public_suffix",
+            "",
+        )
+        or (
+            f"{ext.domain}.{ext.suffix}"
+            if ext.domain and ext.suffix
+            else ext.domain
+        )
+    )
+
+
+def _is_ip(host: str) -> bool:
+    if not host:
+        return False
+
+    try:
+        ipaddress.ip_address(host)
+        return True
+
+    except ValueError:
+        pass
+
+    try:
+        if host.lower().startswith("0x"):
+            ipaddress.ip_address(int(host, 16))
+            return True
+
+        if host.isdigit() and int(host) <= 0xFFFFFFFF:
+            ipaddress.ip_address(int(host))
+            return True
+
+    except (ValueError, OverflowError):
+        pass
+
+    return False
+
+
+def _host_ip(host: str) -> bool:
+    if _is_ip(host):
+        return True
+
+    if host and re.fullmatch(
+        r"(?:\d{1,3}\.){3}\d{1,3}",
+        host,
+    ):
+        return True
+
+    return False
+
+
+def _entropy(value: str) -> float:
+    if not value:
+        return 0.0
+
+    counts = [
+        value.count(char) / len(value)
+        for char in set(value)
+    ]
+
+    return -sum(
+        probability * math.log2(probability)
+        for probability in counts
+        if probability > 0
+    )
+
+
+def _domain_label(host: str) -> str:
+    ext = _TLD_EXTRACT(host or "")
+    return ext.domain or ""
+
+
+def _host_tokens(host: str) -> list[str]:
+    [REDACTED]
+        token
+        for token in re.split(
+            r"[.\-_]",
+            host.lower(),
+        )
+        if token
+    ]
+
+
+def _brand_wrong_place(host: str, path: str) -> bool:
+    registered = _registered_domain(host).lower()
+    combined = f"{host.lower()} {path.lower()}"
+
+    for brand, real_domains in BRANDS.items():
+        if re.search(
+            rf"\b{re.escape(brand)}\b",
+            combined,
+        ):
+            if not any(
+                registered == domain
+                or registered.endswith("." + domain)
+                for domain in real_domains
+            ):
+                return True
+
+    return False
+
+
+def _typosquat(host: str) -> bool:
+    if not host or _is_ip(host):
+        return False
+
+    labels = _host_tokens(host)
+
+    for label in labels:
+        if len(label) < 4:
+            continue
+
+        normalized = label.translate(
+            str.maketrans(
+                {
+                    "0": "o",
+                    "1": "i",
+                    "3": "e",
+                    "5": "s",
+                }
+            )
+        )
+
+        for brand in BRANDS:
+            if (
+                ratio(normalized, brand) >= 80
+                and normalized != brand
+            ):
+                return True
+
+            if (
+                abs(len(normalized) - len(brand)) <= 2
+                and ratio(normalized, brand) >= 70
+            ):
+                return True
+
+    return False
+
+
+def _shortener(host: str) -> bool:
+    value = host.lower()
+
+    if value.startswith("www."):
+        value = value[4:]
+
+    return value in SHORTENERS
+
+
+def analyze_url(url: str) -> dict:
+    raw = (url or "").strip()
+
+    if not raw:
+        raise ValueError("URL is empty.")
+
+    normalized = normalize_url(raw)
+    parsed = urlparse(normalized)
+
+    host = (
+        parsed.hostname or ""
+    ).lower().rstrip(".")
+
+    if not host:
+        raise ValueError(
+            "URL has no valid hostname."
+        )
+
+    registered = _registered_domain(host).lower()
+    label = _domain_label(host)
+
+    subdomain = (
+        _TLD_EXTRACT(host).subdomain or ""
+    ).lower()
+
+    tokens = [REDACTED]
+    path = parsed.path or ""
+    query = parsed.query or ""
+
+    tld = (
+        _TLD_EXTRACT(host).suffix or ""
+    ).lower()
+
+    query_params = [
+        parameter
+        for parameter in query.split("&")
+        if parameter
+    ]
+
+    ip_host = _host_ip(host)
+    punycode = "xn--" in host
+    non_ascii = any(
+        ord(char) > 127
+        for char in raw
+    )
+
+    suspicious_tld = tld in SUSPICIOUS_TLDS
+    brand_wrong = _brand_wrong_place(
+        host,
+        path,
+    )
+
+    typo = (
+        False
+        if registered in TRUSTED_DOMAINS
+        else _typosquat(host)
+    )
+
+    shortener = _shortener(host)
+
+    credential_hits = [
+        keyword
+        for keyword in CREDENTIAL_KEYWORDS
+        if re.search(
+            rf"\b{re.escape(keyword)}\b",
+            f"{host} {path}",
+            re.I,
+        )
+    ]
+
+    try:
+        port = parsed.port
+
+    except ValueError as exc:
+        raise ValueError(
+            "URL contains an invalid port."
+        ) from exc
+
+    nonstandard_port = (
+        port is not None
+        and port not in (80, 443)
+    )
+
+    dangerous_extension = any(
+        re.search(
+            rf"{re.escape(extension)}(?:$|[?#])",
+            path,
+            re.I,
+        )
+        for extension in SUSPICIOUS_EXTENSIONS
+    )
+
+    domain_entropy = _entropy(label)
+
+    vowels = sum(
+        char in "aeiou"
+        for char in label.lower()
+    )
+
+    consonants = sum(
+        char.isalpha()
+        and char.lower() not in "aeiou"
+        for char in label.lower()
+    )
+
+    # Feature order is intentionally kept stable because
+    # the trained URL model expects exactly these 36 values.
+    features = np.array(
+        [
+            len(raw),  # 1. URL length
+            len(host),  # 2. Host length
+            len(path),  # 3. Path length
+            raw.count("."),  # 4. Dots
+            raw.count("-"),  # 5. Hyphens
+            raw.count("_"),  # 6. Underscores
+            raw.count("@"),  # 7. @ symbols
+            raw.count("%"),  # 8. Encoded characters
+            raw.count("/"),  # 9. Slashes
+            raw.count("?"),  # 10. Query marker
+            raw.count("="),  # 11. Equals signs
+            len(query_params),  # 12. Query parameters
+            sum(char.isdigit() for char in raw),  # 13. Digits
+            sum(char.isupper() for char in raw),  # 14. Uppercase
+            sum(char.isalpha() for char in raw),  # 15. Letters
+            (
+                sum(char.isdigit() for char in raw)
+                / max(len(raw), 1)
+            ),  # 16. Digit ratio
+            len(_TOKEN_RE.findall(host)),  # 17. Host tokens
+            (
+                len(subdomain.split("."))
+                if subdomain
+                else 0
+            ),  # 18. Subdomain count
+            len(label),  # 19. Registered label length
+            max(
+                (
+                    len(token)
+                    for token in tokens
+                ),
+                default=0,
+            ),  # 20. Longest host token
+            sum(
+                char == "-"
+                for char in host
+            ),  # 21. Host hyphens
+            sum(
+                char.isdigit()
+                for char in host
+            ),  # 22. Host digits
+            int(suspicious_tld),  # 23. Suspicious TLD
+            int(brand_wrong),  # 24. Brand in wrong place
+            int(typo),  # 25. Typosquat
+            int(punycode),  # 26. Punycode
+            int(non_ascii),  # 27. Non-ASCII
+            int(shortener),  # 28. URL shortener
+            len(credential_hits),  # 29. Credential keywords
+            int(nonstandard_port),  # 30. Non-standard port
+            int(
+                parsed.scheme.lower()
+                in {"data", "javascript"}
+            ),  # 31. Dangerous scheme
+            int("//" in path),  # 32. Double slash
+            int(dangerous_extension),  # 33. Dangerous extension
+            domain_entropy,  # 34. Domain entropy
+            (
+                vowels
+                / max(consonants, 1)
+            ),  # 35. Vowel/consonant ratio
+            int(len(raw) > 75),  # 36. Long URL
+        ],
+        dtype=float,
+    )
+
+    hard_flags = []
+
+    if "@" in raw:
+        hard_flags.append("@ in URL")
+
+    if ip_host:
+        hard_flags.append("IP-address host")
+
+    if punycode or non_ascii:
+        hard_flags.append(
+            "punycode/homoglyph"
+        )
+
+    if brand_wrong:
+        hard_flags.append(
+            "brand in wrong place"
+        )
+
+    if typo:
+        hard_flags.append(
+            "possible typosquatting"
+        )
+
+    if credential_hits and suspicious_tld:
+        hard_flags.append(
+            "credential keyword + suspicious TLD"
+        )
+
+    trusted = registered in TRUSTED_DOMAINS
+
+    return {
+        "features": features,
+        "normalized": normalized,
+        "host": host,
+        "registered_domain": registered,
+        "path": path,
+        "tld": tld,
+        "trusted": trusted,
+        "hard_flags": hard_flags,
+        "signals": {
+            "ip_host": ip_host,
+            "punycode": punycode,
+            "non_ascii": non_ascii,
+            "brand_wrong_place": brand_wrong,
+            "typosquat": typo,
+            "shortener": shortener,
+            "credential_hits": credential_hits,
+            "suspicious_tld": suspicious_tld,
+            "nonstandard_port": nonstandard_port,
+            "dangerous_extension": dangerous_extension,
+        },
+    }
+
+
+def extract_features(url: str) -> np.ndarray:
+    return analyze_url(url)["features"]
+
+
+# Compatibility helpers retained for older imports.
+# Email and SMS production models use text pipelines directly
+# instead of these hand-crafted feature vectors.
+
+
+def extract_email_features(
+    email_text: str,
+) -> list[float]:
+    text = email_text or ""
+    words = text.split()
+
+    text_length = max(len(text), 1)
+    total_words = max(len(words), 1)
+
+    return [
+        float(len(text)),
+        float(len(words)),
+        float(len(set(words))),
+        float(
+            len(
+                re.findall(
+                    r"https?://",
+                    text,
+                    re.I,
+                )
+            )
+        ),
+        float(
+            sum(
+                char.isdigit()
+                for char in text
+            )
+        ),
+        float(
+            sum(
+                char.isupper()
+                for char in text
+            )
+        ),
+        float(
+            sum(
+                1
+                for word in (
+                    "verify",
+                    "login",
+                    "password",
+                    "bank",
+                    "account",
+                    "otp",
+                )
+                if re.search(
+                    rf"\b{word}\b",
+                    text,
+                    re.I,
+                )
+            )
+        ),
+        float(len(text)) / total_words,
+        float(
+            sum(
+                char.isdigit()
+                for char in text
+            )
+        ) / text_length,
+    ]
+
+
+def extract_sms_features(
+    sms: str,
+) -> list[float]:
+    text = sms or ""
+    words = text.split()
+
+    text_length = max(len(text), 1)
+    total_words = max(len(words), 1)
+
+    return [
+        float(len(text)),
+        float(len(words)),
+        float(
+            len(
+                re.findall(
+                    r"https?://",
+                    text,
+                    re.I,
+                )
+            )
+        ),
+        float(
+            sum(
+                char.isdigit()
+                for char in text
+            )
+        ),
+        float(
+            sum(
+                char.isupper()
+                for char in text
+            )
+        ),
+        float(
+            sum(
+                1
+                for word in (
+                    "verify",
+                    "login",
+                    "bank",
+                    "otp",
+                    "kyc",
+                )
+                if re.search(
+                    rf"\b{word}\b",
+                    text,
+                    re.I,
+                )
+            )
+        ),
+        float(len(text)) / total_words,
+        float(
+            sum(
+                char.isdigit()
+                for char in text
+            )
+        ) / text_length,
+    ]
+
+
+
+========== utils\scoring.py ==========
+from __future__ import annotations
+
+from typing import Iterable, Sequence
+
+
+WEIGHTS_URL = {
+    "at_symbol": 18,
+    "ip_host": 35,
+    "punycode": 30,
+    "non_ascii": 25,
+    "brand_wrong_place": 30,
+    "typosquatting": 28,
+    "suspicious_tld": 15,
+    "shortener": 12,
+    "credential_keyword": 5,
+    "long_url": 8,
+    "deep_subdomain": 8,
+    "nonstandard_port": 10,
+    "double_slash": 8,
+    "encoded_chars": 6,
+    "dangerous_extension": 20,
+    "many_query_params": 6,
+}
+
+
+def risk_label(pct: float) -> str:
+    """Convert a numerical risk score into a risk category."""
+    pct = float(pct)
+
+    if pct < 30:
+        return "Low"
+
+    if pct < 60:
+        return "Medium"
+
+    return "High"
+
+
+def combine(
+    rule_pct: float,
+    ml_pct: float,
+    w_rule: float = 0.4,
+    w_ml: float = 0.6,
+) -> float:
+    """Combine rule-based and machine-learning risk scores."""
+    total_weight = w_rule + w_ml
+
+    if total_weight <= 0:
+        raise ValueError("Scoring weights must be positive.")
+
+    value = (
+        float(rule_pct) * w_rule
+        + float(ml_pct) * w_ml
+    ) / total_weight
+
+    return max(0.0, min(100.0, value))
+
+
+def apply_overrides(
+    final_pct: float,
+    hard_flags: Iterable[str] | None = None,
+    trusted: bool = False,
+) -> float:
+    """Apply hard-risk and trusted-domain score overrides."""
+    hard_flags = list(hard_flags or [])
+    value = float(final_pct)
+
+    if hard_flags:
+        value = max(value, 70.0)
+
+    elif trusted:
+        value = min(value, 15.0)
+
+    return max(0.0, min(100.0, value))
+
+
+def make_reasons(
+    items: Sequence[tuple[str, float]],
+    limit: int = 5,
+) -> list[dict]:
+    """Clean, sort, and limit the reasons shown to the user."""
+    cleaned = [
+        (str(text), float(points))
+        for text, points in items
+        if text
+    ]
+
+    cleaned.sort(
+        key=lambda item: item[1],
+        reverse=True,
+    )
+
+    return [
+        {
+            "text": text,
+            "points": round(points, 1),
+        }
+        for text, points in cleaned[:limit]
+    ]
+
+
+def score_from_points(
+    points: float,
+    max_score: float,
+) -> float:
+    """Convert a raw point score into a percentage."""
+    if max_score <= 0:
+        return 0.0
+
+    score = (
+        float(points) / max_score
+    ) * 100.0
+
+    return max(
+        0.0,
+        min(100.0, score),
+    )
+
+
+
+========== utils\text_rules.py ==========
+
+from __future__ import annotations
+
+import re
+from html import unescape
+from urllib.parse import urlparse
+
+from utils.brands import (
+    EMAIL_INFO_REQUESTS,
+    EMAIL_SUSPICIOUS_WORDS,
+    EMAIL_URGENCY_PHRASES,
+    INDIAN_PHISHING_PHRASES,
+    SMS_KEYWORDS,
+    SMS_URGENCY_PHRASES,
+    SUSPICIOUS_EXTENSIONS,
+)
+
+
+URL_RE = re.compile(
+    r'''(?i)(?:https?://|www\.)[^\s<>'"]+'''
+)
+
+EMAIL_RE = re.compile(
+    r"(?i)\b[\w.+-]+@[\w.-]+\.[a-z]{2,}\b"
+)
+
+
+def _contains_phrase(text: str, phrase: str) -> bool:
+    phrase = phrase.strip()
+    escaped = re.escape(phrase)
+
+    if " " in phrase:
+        return (
+            re.search(
+                rf"(?<!\w){escaped}(?!\w)",
+                text,
+                re.I,
+            )
+            is not None
+        )
+
+    return (
+        re.search(
+            rf"\b{escaped}\b",
+            text,
+            re.I,
+        )
+        is not None
+    )
+
+
+def keyword_hits(text: str, words) -> list[str]:
+    return [
+        word
+        for word in words
+        if _contains_phrase(text, word)
+    ]
+
+
+def extract_urls(text: str) -> list[str]:
+    urls = []
+
+    for raw_url in URL_RE.findall(text or ""):
+        cleaned_url = raw_url.rstrip(
+            ".,;:!?)]}"
+        )
+        urls.append(cleaned_url)
+
+    return urls
+
+
+def email_rules(
+    text: str,
+) -> tuple[
+    float,
+    list[tuple[str, float]],
+    list[str],
+]:
+    text = unescape(text or "")
+    lower = text.lower()
+
+    points = 0.0
+    reasons: list[tuple[str, float]] = []
+    hard_flags: list[str] = []
+
+    # Suspicious email-related keywords.
+    hits = keyword_hits(
+        lower,
+        EMAIL_SUSPICIOUS_WORDS,
+    )
+
+    if hits:
+        points_to_add = min(
+            20.0,
+            len(hits) * 4.0,
+        )
+
+        points += points_to_add
+
+        reasons.append(
+            (
+                f"Suspicious email keywords: {', '.join(hits)}",
+                points_to_add,
+            )
+        )
+
+    # Urgency-related language.
+    hits = keyword_hits(
+        lower,
+        EMAIL_URGENCY_PHRASES,
+    )
+
+    if hits:
+        points_to_add = min(
+            15.0,
+            len(hits) * 5.0,
+        )
+
+        points += points_to_add
+
+        reasons.append(
+            (
+                f"Urgency language: {', '.join(hits)}",
+                points_to_add,
+            )
+        )
+
+    # Requests for credentials or payment information.
+    hits = keyword_hits(
+        lower,
+        EMAIL_INFO_REQUESTS,
+    )
+
+    if hits:
+        points_to_add = min(
+            25.0,
+            len(hits) * 7.0,
+        )
+
+        points += points_to_add
+
+        reasons.append(
+            (
+                f"Credential/payment request: {', '.join(hits)}",
+                points_to_add,
+            )
+        )
+
+        credential_phrases = (
+            "send otp",
+            "share otp",
+            "enter password",
+            "cvv",
+        )
+
+        if any(
+            _contains_phrase(lower, phrase)
+            for phrase in credential_phrases
+        ):
+            hard_flags.append("credential request")
+
+    # Links found in the email.
+    urls = extract_urls(text)
+
+    if len(urls) >= 2:
+        points += 8
+        reasons.append(
+            (
+                "Multiple links found",
+                8,
+            )
+        )
+
+    if urls:
+        reasons.append(
+            (
+                f"{len(urls)} URL(s) found in email",
+                min(8, len(urls) * 2),
+            )
+        )
+
+    # Suspicious top-level domains.
+    if re.search(
+        r"(?i)\.(xyz|top|tk|gq|ml|cf|ga|click|zip)\b",
+        text,
+    ):
+        points += 15
+        reasons.append(
+            (
+                "Suspicious link TLD detected",
+                15,
+            )
+        )
+
+    # Potentially dangerous file extensions.
+    if any(
+        extension in lower
+        for extension in SUSPICIOUS_EXTENSIONS
+    ):
+        points += 18
+        reasons.append(
+            (
+                "Potentially dangerous attachment/file extension mentioned",
+                18,
+            )
+        )
+
+    # Check for displayed links whose destination differs.
+    link_pattern = (
+        r'''(?i)<a\b[^>]*href\s*=\s*['"]([^'"]+)['"][^>]*>'''
+        r"(.*?)"
+        r"</a>"
+    )
+
+    if re.search(
+        link_pattern,
+        text,
+        re.S,
+    ):
+        for href, label in re.findall(
+            link_pattern,
+            text,
+            re.S,
+        ):
+            href_host = urlparse(href).hostname or ""
+
+            visible_text = unescape(
+                re.sub(
+                    r"<[^>]+>",
+                    " ",
+                    label,
+                )
+            )
+
+            label_url = URL_RE.search(visible_text)
+
+            if label_url and href_host:
+                shown_host = (
+                    urlparse(label_url.group(0)).hostname
+                    or ""
+                )
+
+                if (
+                    shown_host
+                    and shown_host.lower()
+                    != href_host.lower()
+                ):
+                    points += 25
+
+                    reasons.append(
+                        (
+                            "Displayed link differs from destination",
+                            25,
+                        )
+                    )
+
+                    hard_flags.append("link mismatch")
+                    break
+
+    # Generic greetings.
+    if re.search(
+        r"(?i)\bdear\s+(customer|user)\b",
+        lower,
+    ):
+        points += 5
+        reasons.append(
+            (
+                "Generic greeting used",
+                5,
+            )
+        )
+
+    # Threats combined with urgency.
+    if (
+        re.search(
+            r"(?i)(suspended|blocked|legal action)",
+            lower,
+        )
+        and re.search(
+            r"(?i)(urgent|immediately|act now|verify)",
+            lower,
+        )
+    ):
+        points += 18
+
+        reasons.append(
+            (
+                "Threat plus urgency combination",
+                18,
+            )
+        )
+
+        hard_flags.append("urgency + threat")
+
+    # Compare From and Reply-To domains.
+    sender = re.search(
+        r"(?im)^\s*from:\s*[^\n<]*<[^>]*@([^>\s]+)>",
+        text,
+    )
+
+    reply = re.search(
+        r"(?im)^\s*reply-to:\s*[^\n<]*<[^>]*@([^>\s]+)>",
+        text,
+    )
+
+    if (
+        sender
+        and reply
+        and sender.group(1).lower()
+        != reply.group(1).lower()
+    ):
+        points += 18
+
+        reasons.append(
+            (
+                "From and Reply-To domains differ",
+                18,
+            )
+        )
+
+        hard_flags.append("reply-to mismatch")
+
+    return (
+        min(points, 100.0),
+        reasons,
+        hard_flags,
+    )
+
+
+def sms_rules(
+    text: str,
+    sender: str = "",
+) -> tuple[
+    float,
+    list[tuple[str, float]],
+    list[str],
+]:
+    text = text or ""
+    lower = text.lower()
+
+    points = 0.0
+    reasons: list[tuple[str, float]] = []
+    hard_flags: list[str] = []
+
+    # General SMS risk keywords.
+    hits = keyword_hits(
+        lower,
+        SMS_KEYWORDS,
+    )
+
+    # "free" by itself is common in normal conversation.
+    # Only treat it as suspicious when it appears in a
+    # prize, reward, gift, or similar context.
+    if "free" in hits and not re.search(
+        r"(?i)\b(?:free\s+(?:gift|prize|reward|cash|voucher)"
+        r"|(?:gift|prize|reward|cash|voucher)\s+is\s+free)\b",
+        lower,
+    ):
+        hits.remove("free")
+
+    if hits:
+        points_to_add = min(
+            22.0,
+            len(hits) * 3.5,
+        )
+
+        points += points_to_add
+
+        reasons.append(
+            (
+                f"SMS risk keywords: {', '.join(hits)}",
+                points_to_add,
+            )
+        )
+
+    # Urgency-related phrases.
+    hits = keyword_hits(
+        lower,
+        SMS_URGENCY_PHRASES,
+    )
+
+    if hits:
+        points_to_add = min(
+            15.0,
+            len(hits) * 5.0,
+        )
+
+        points += points_to_add
+
+        reasons.append(
+            (
+                f"Urgency language: {', '.join(hits)}",
+                points_to_add,
+            )
+        )
+
+    # Indian-context phishing/scam patterns.
+    if any(
+        _contains_phrase(lower, phrase)
+        for phrase in INDIAN_PHISHING_PHRASES
+    ):
+        points += 15
+
+        reasons.append(
+            (
+                "Indian-context phishing/scam pattern detected",
+                15,
+            )
+        )
+
+    # OTP requests.
+    otp_request = (
+        re.search(
+            r"(?i)\b(?:share|send|tell|give)\s+"
+            r"(?:me\s+)?(?:the\s+)?otp\b",
+            lower,
+        )
+        or re.search(
+            r"(?i)\botp\s+(?:is|code)\b.*(?:http|www\.)",
+            lower,
+        )
+    )
+
+    if otp_request:
+        points += 30
+
+        reasons.append(
+            (
+                "OTP-sharing request detected",
+                30,
+            )
+        )
+
+        hard_flags.append("otp request")
+
+    # Potentially dangerous file extensions.
+    if any(
+        extension in lower
+        for extension in SUSPICIOUS_EXTENSIONS
+    ):
+        points += 18
+
+        reasons.append(
+            (
+                "Potentially dangerous file extension mentioned",
+                18,
+            )
+        )
+
+    # Electricity-disconnection scam pattern.
+    if re.search(
+        r"(?i)\b(?:electricity|bill)\b.*\bdisconnect\b",
+        lower,
+    ):
+        points += 12
+
+        reasons.append(
+            (
+                "Electricity-disconnect scam pattern",
+                12,
+            )
+        )
+
+    # Numeric sender claiming to represent a bank or service.
+    if sender:
+        sender_clean = sender.strip()
+
+        if re.fullmatch(
+            r"\+?\d{10,13}",
+            sender_clean,
+        ):
+            bank_words = (
+                "sbi",
+                "hdfc",
+                "icici",
+                "axis",
+                "bank",
+                "kyc",
+            )
+
+            if any(
+                _contains_phrase(lower, word)
+                for word in bank_words
+            ):
+                points += 20
+
+                reasons.append(
+                    (
+                        "Numeric sender claims a bank/service",
+                        20,
+                    )
+                )
+
+                hard_flags.append("sender mimicry")
+
+    return (
+        min(points, 100.0),
+        reasons,
+        hard_flags,
+    )
