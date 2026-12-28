@@ -29,3 +29,10 @@ models/url_features_meta.json
 
 # IDE
 .vscode/
+
+# Generated audit reports
+project_audit.txt
+project_tree.txt
+project_tree_clean.txtphishsense.zip
+phishsense.zip
+project_tree_clean.txt

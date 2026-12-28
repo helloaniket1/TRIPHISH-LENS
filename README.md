@@ -102,6 +102,8 @@ Final score = 0.4 × Rule score + 0.6 × ML score
 
 ## 📂 Project structure
 
+> Note: This shows the local working directory. Some generated and ignored files are not included in the GitHub repository.
+
 ```
 PHISH_SENSE/
 ├── App.py
@@ -302,11 +304,10 @@ utils/Features.py → analyze_url()      → 36 features
       ↓
 models/url_model.pkl (Random Forest)   → P(phishing)  = ML score
       ↓
-app.py: final = 0.4 × rule score + 0.6 × ML score → overrides → risk label
+App.py: final = 0.4 × rule score + 0.6 × ML score → overrides → risk label
 ```
 
-Training lives in `ml_models/url_ml_model.py`; inference is `_class_probability(url_model, features, 1)` in `app.py`.
-
+Training lives in `ml_models/url_ml_model.py`; inference is `_class_probability(url_model, features, 1)` in `App.py`.
 ### Configuration
 
 | Setting | Value | Why |
@@ -412,7 +413,7 @@ Set `GRAMMAR_ENABLED=1` and `pip install language-tool-python` (requires Java). 
 ### Tests
 
 ```bash
-pytest -q
+python -m pytest -q
 ```
 
 Covers URL feature shape and normalization, hard flags, trusted-domain handling, risk thresholds, score combination, email/SMS rules, the "are you free tonight?" false-positive case and empty-input handling.
@@ -424,12 +425,12 @@ Covers URL feature shape and normalization, hard flags, trusted-domain handling,
 Things worth knowing, or fixing, if you keep developing this:
 
 1. **Large artifacts.** `url_model.pkl` is ~300 MB and the datasets total ~125 MB. Keep them out of Git (the `.gitignore` already does) or use Git LFS / a release asset.
-2. **`sms_threshold.json` is saved but never read.** `app.py` doesn't use the smishing alert threshold; it relies only on the 0.4/0.6 blend.
-3. **Duplicated URL weights.** `WEIGHTS_URL` in `utils/scoring.py` is unused; the real weights are hard-coded in `_url_rule_score()` in `app.py`. Consider consolidating.
-4. **Unused imports** in `app.py` (`extract_features`, `score_from_points`), and unused legacy helpers `extract_email_features` / `extract_sms_features` in `Features.py`.
-5. **`.gitignore` ignores `models/*.json`**, which hides `url_features_meta.json` and `sms_threshold.json`; fine if intentional.
-6. **`__pycache__/` was included in the zip** and should not be committed.
-7. **Pickle files are not safe to load from untrusted sources.** Only load models you trained yourself.
+2. **`sms_threshold.json` is saved but never read.** `App.py` doesn't use the smishing alert threshold; it relies only on the 0.4/0.6 blend.
+3. **Duplicated URL weights.** `WEIGHTS_URL` in `utils/scoring.py` is unused; the real weights are hard-coded in `_url_rule_score()` in `App.py`. Consider consolidating.
+4. **Unused imports** in `App.py` (`extract_features`, `score_from_points`), and unused legacy helpers `extract_email_features` / `extract_sms_features` in `Features.py`.
+
+5. **Generated model metadata.** `.gitignore` excludes `models/url_features_meta.json`, but keeps `models/sms_threshold.json` tracked.
+6. **`__pycache__/` was included in the zip** and should not be committed.\n7. **Pickle files are not safe to load from untrusted sources.** Only load models you trained yourself.
 8. **Rule coverage is lexical.** Keyword and brand lists are small and fixed, and the trusted-domain list is 26 entries, so unfamiliar legit sites rely entirely on the ML score.
 
 ---
