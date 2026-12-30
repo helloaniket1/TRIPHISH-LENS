@@ -96,30 +96,39 @@ Detection results are predictions and should not be considered a guarantee of sa
 ### Home Page
 ![Home Page](screenshots/home.png)<img width="1901" height="907" alt="Screenshot 2026-12-30 224352" src="https://github.com/user-attachments/assets/e0bcc51c-3c92-4ebe-8b4b-9a3b419bd908" />
 
+### Registration Page
+![Register Page](screenshots/register.png)<img width="1917" height="913" alt="Screenshot 2026-12-30 224424" src="https://github.com/user-attachments/assets/fd8c4ddb-9d1d-4ad2-9e43-eb86ef010743" />
 
 ### Login Page
-![Login Page](screenshots/login.png)
+![Login Page](screenshots/login.png)<img width="1917" height="910" alt="Screenshot 2026-12-30 224450" src="https://github.com/user-attachments/assets/84ef4fe8-88a3-4ba4-ab3f-a42185e0ce67" />
 
-### Registration Page
-![Register Page](screenshots/register.png)
 
 ### Dashboard
-![Dashboard](screenshots/dashboard.png)
+![Dashboard](screenshots/dashboard.png)<img width="1917" height="907" alt="Screenshot 2026-12-30 224524" src="https://github.com/user-attachments/assets/72f78137-4121-4d0e-a113-4ffc83857e73" />
+
 
 ### URL Scanner
-![URL Scanner](screenshots/url-scanner.png)
+![URL Scanner](screenshots/url-scanner.png)<img width="1917" height="896" alt="Screenshot 2026-12-30 224556" src="https://github.com/user-attachments/assets/19eb5448-ae46-45cc-9a3b-282eb5a6f618" />
+
 
 ### Email Scanner
-![Email Scanner](screenshots/email-scanner.png)
+![Email Scanner](screenshots/email-scanner.png)<img width="1917" height="903" alt="Screenshot 2026-12-30 224616" src="https://github.com/user-attachments/assets/d6440ea9-cffc-4acb-a94d-4f429e261742" />
+
 
 ### SMS Scanner
-![SMS Scanner](screenshots/sms-scanner.png)
+![SMS Scanner](screenshots/sms-scanner.png)<img width="1917" height="906" alt="Screenshot 2026-12-30 224638" src="https://github.com/user-attachments/assets/ee68de37-fcf1-4fca-aed9-c13365e48189" />
+
 
 ### Scan Result
-![Scan Result](screenshots/result.png)
+![Scan Result](screenshots/result.png)<img width="1105" height="882" alt="Screenshot 2026-12-30 225046" src="https://github.com/user-attachments/assets/3ab062a1-bc33-4c5f-87cf-3d7199a9f894" />
+
+### Help
+![Help](screenshot/help.png)<img width="1917" height="836" alt="Screenshot 2026-12-30 224707" src="https://github.com/user-attachments/assets/65b81ce5-aac8-4b89-bd09-34af35e2fd0c" />
+
 
 ### Scan History
-![Scan History](screenshots/history.png)
+![Scan History](screenshots/history.png)<img width="1895" height="910" alt="Screenshot 2026-12-30 225012" src="https://github.com/user-attachments/assets/bd7dd5f9-b360-4e46-896a-9efa4aa0a149" />
+
 
 ## Routes
 
