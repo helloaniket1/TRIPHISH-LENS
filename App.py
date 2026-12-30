@@ -38,7 +38,7 @@ app.config["SECRET_KEY"] = os.getenv("FLASK_SECRET_KEY")
 
 if not app.config["SECRET_KEY"]:
     raise RuntimeError("FLASK_SECRET_KEY environment variable is not set.")
-app.config["SQLALCHEMY_DATABASE_URI"] = "sqlite:///" + str(BASE_DIR / "phishsense.db")
+app.config["SQLALCHEMY_DATABASE_URI"] = "sqlite:///" + str(BASE_DIR / "triphish_lens.db")
 app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
 
 db = SQLAlchemy(app)
@@ -311,6 +311,9 @@ def register():
 
 @app.route("/login", methods=["GET", "POST"])
 def login():
+    if current_user.is_authenticated:
+        return redirect(url_for("dashboard"))
+
     if request.method == "POST":
         identity = request.form.get("identity", "").strip()
         password = request.form.get("password", "")
@@ -339,16 +342,18 @@ def logout():
     logout_user()
     flash("You have been logged out.", "success")
     response = redirect(url_for("home"))
-    response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+    response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, private, max-age=0"
     response.headers["Pragma"] = "no-cache"
+    response.headers["Vary"] = "Cookie"
     response.headers["Expires"] = "0"
     return response
 
 
 @app.after_request
 def prevent_cache(response):
-    response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+    response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, private, max-age=0"
     response.headers["Pragma"] = "no-cache"
+    response.headers["Vary"] = "Cookie"
     response.headers["Expires"] = "0"
     return response
 
@@ -377,6 +382,7 @@ def history():
 
 
 @app.route("/")
+@login_required
 def home():
     return render_template("home.html")
 
@@ -631,10 +637,11 @@ def scan_result(scan_id):
         reasons=reasons
     )
 
-# RECOVERY PAGE--------------------
+# HELP PAGE--------------------
 
-@app.route("/recovery", methods=["GET", "POST"])
-def recovery():
+@app.route("/help", methods=["GET", "POST"])
+@login_required
+def help():
     recovery_type = (
         request.form.get("type")
         if request.method == "POST"
@@ -668,7 +675,7 @@ def recovery():
     }.get(recovery_type, [])
 
     return render_template(
-        "recovery.html",
+        "help.html",
         steps=steps,
         recovery_type=recovery_type,
     )

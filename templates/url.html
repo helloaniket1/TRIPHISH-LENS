@@ -5,7 +5,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 
-<title>PhishSense - URL Check</title>
+<title>TRIPHISH LENS - URL Check</title>
 
 <link rel="stylesheet" href="{{ url_for('static', filename='css/theme.css') }}">
 <link rel="stylesheet" href="{{ url_for('static', filename='css/app.css') }}">
@@ -18,7 +18,7 @@
 
         <a class="brand" href="{{ url_for('home') }}">
             <span class="brand-mark" aria-hidden="true"></span>
-            PhishSense
+            TRIPHISH LENS
         </a>
 
        <nav class="nav" aria-label="Main">
@@ -26,7 +26,7 @@
         <a href="{{ url_for('form') }}" class="active" aria-current="page">URL</a>
         <a href="{{ url_for('email_check') }}">Email</a>
         <a href="{{ url_for('sms_check') }}">SMS</a>
-        <a href="{{ url_for('recovery') }}">Recovery</a>
+        <a href="{{ url_for('help') }}">Help</a>
        </nav>
     </div>
 </header>
@@ -154,5 +154,13 @@
 
 </main>
 
+
+<script>
+window.addEventListener("pageshow", function(event) {
+    if (event.persisted) {
+        window.location.reload();
+    }
+});
+</script>
 </body>
 </html>

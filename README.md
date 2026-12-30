@@ -1,436 +1,302 @@
-# 🛡️ PhishSense — Multi-Channel Phishing Detection
+# 🛡️ TRIPHISH LENS
 
-A Flask web app that scores **URLs, emails and SMS messages** for phishing risk. It combines trained scikit-learn models with a hand-written rule engine and explains every result with the top reasons behind the score.
+## 📌 About The Project
 
----
+**TRIPHISH LENS** is a machine learning-based cybersecurity web application designed to detect potential phishing threats across URLs, emails, and SMS messages.
+
+The application combines machine learning models with rule-based detection techniques to analyze suspicious content, generate risk scores, and provide detection insights through a user-friendly web interface.
+
+It includes user authentication, a dashboard, scan history, and phishing awareness features to help users understand and identify potential cybersecurity threats.
+
+## 🎯 Objectives
+
+- Detect potentially malicious URLs, emails, and SMS messages.
+- Apply machine learning techniques to phishing detection.
+- Combine ML predictions with rule-based analysis.
+- Generate risk scores and detection insights.
+- Provide a simple and user-friendly web interface.
+- Promote phishing awareness and cybersecurity practices.
 
 ## ✨ Features
 
-- **URL check**: 36 engineered features → calibrated Random Forest, plus rules for IP hosts, punycode, typosquatting, brand misuse, suspicious TLDs and more.
-- **Email check**: TF-IDF + Logistic Regression, plus rules for urgency, credential requests, link/text mismatch and Reply-To mismatch.
-- **SMS check**: word + character n-gram TF-IDF with a 3-class model (ham / spam / smishing), plus India-specific scam rules (KYC, UPI, FASTag, electricity-bill, APK, AnyDesk).
-- **SMS link analysis**: every URL found in an SMS is run through the URL analyzer and raises the SMS rule score.
-- **OCR**: upload a PNG/JPG/WEBP screenshot of an email or SMS (5 MB limit) and the text is extracted with Tesseract.
-- **Explainable output**: rule score, ML score, final score and up to 5 ranked reasons.
-- **Recovery page**: step-by-step guidance after a password, bank, OTP or device compromise (includes India's 1930 cyber-crime helpline).
-- **User accounts**: registration and login pages for accessing the application.
-- **Dashboard**: a dedicated dashboard page after login.
-- **Scan history**: a history page and local SQLite database (`phishsense.db`) for application data.
+- 🔗 **URL Phishing Detection** – Analyze URLs and identify potentially suspicious website addresses.
+- 📧 **Email Phishing Detection** – Scan email content for phishing indicators.
+- 📱 **SMS Phishing Detection** – Detect suspicious and potentially fraudulent text messages.
+- 🤖 **Machine Learning Classification** – Use trained ML models for phishing detection.
+- 🧠 **Rule-Based Analysis** – Evaluate common phishing indicators.
+- 📊 **Risk Assessment** – Generate risk percentages and risk classifications.
+- 🔍 **Detection Insights** – Display reasons contributing to scan results.
+- 🔐 **User Authentication** – Registration, login, logout, and session management.
+- 🖥️ **Dashboard** – Centralized access to scanning modules.
+- 📜 **Scan History** – Review previous scan results.
+- 🛡️ **Phishing Awareness** – Provide information about phishing threats and prevention.
 
----
+## 🛠️ Technology Stack
+
+| Technology | Purpose |
+|---|---|
+| Python | Core programming language |
+| Flask | Backend web framework |
+| HTML5 | Web page structure |
+| CSS3 | UI styling |
+| JavaScript | Frontend interaction |
+| Bootstrap | Responsive UI components |
+| SQLite | Database storage |
+| Scikit-learn | Machine learning |
+| Pandas | Dataset processing |
+| NumPy | Numerical data processing |
+| TF-IDF | Text feature extraction |
+| Flask-Login | User authentication |
+| Flask-SQLAlchemy | Database integration |
+| Pillow | Image processing |
+| Pytesseract | OCR text extraction |
+
+## 🤖 Detection Modules
+
+### 🔗 URL Phishing Detection
+
+- URL feature extraction and analysis
+- Rule-based suspicious URL checks
+- Machine learning classification
+- Risk score generation
+
+### 📧 Email Phishing Detection
+
+- Email text preprocessing
+- TF-IDF feature extraction
+- Machine learning classification
+- Phishing and legitimate email prediction
+
+### 📱 SMS Phishing Detection
+
+- SMS text processing
+- Text feature extraction
+- Machine learning classification
+- Suspicious message identification
+
+## 📊 Detection Approach
+
+TRIPHISH LENS combines machine learning predictions with rule-based analysis to assess suspicious content.
+
+For URL scanning, the scoring approach is:
+
+**Final Score = (40% × Rule Score) + (60% × ML Score)**
+
+The application provides:
+
+- Risk Percentage
+- Risk Classification
+- Detection Indicators
+- Scan Result Details
+
+Detection results are predictions and should not be considered a guarantee of safety or maliciousness.
 
 ## 📸 Screenshots
 
+### Home Page
+![Home Page](screenshots/home.png)
 
-🏠 Home
-<p align="center">
-<img width="1901" height="1080" alt="Screenshot (516)" src="https://github.com/user-attachments/assets/7fc2c694-0e38-4de2-b6b5-4fa6c23db619" />
+### Login Page
+![Login Page](screenshots/login.png)
 
-</p>
+### Registration Page
+![Register Page](screenshots/register.png)
 
+### Dashboard
+![Dashboard](screenshots/dashboard.png)
 
+### URL Scanner
+![URL Scanner](screenshots/url-scanner.png)
 
-🔗 URL check
-<p align="center">
- <img width="1920" height="1080" alt="Screenshot (517)" src="https://github.com/user-attachments/assets/4270fdf7-a432-4196-90c0-58562883e3e8" />
-</p>
+### Email Scanner
+![Email Scanner](screenshots/email-scanner.png)
 
+### SMS Scanner
+![SMS Scanner](screenshots/sms-scanner.png)
 
- 📧 Email check
-<p align="center">
- <img width="1920" height="1080" alt="Screenshot (518)" src="https://github.com/user-attachments/assets/cb597e7b-9468-4e7b-a0a7-694432edc43e" />
-</p>
+### Scan Result
+![Scan Result](screenshots/result.png)
 
-💬 SMS check
-<p align="center">
-<img width="1920" height="1080" alt="Screenshot (519)" src="https://github.com/user-attachments/assets/be8cb33f-0a8c-421a-93d4-fb5e4ef7c735" />
-</p>
+### Scan History
+![Scan History](screenshots/history.png)
 
+## Routes
 
+The application provides the following routes for phishing detection, user authentication, scan history, and incident recovery.
 
-🔴 Result: high risk
-<p align="center">
- <img width="1920" height="912" alt="Screenshot (521)" src="https://github.com/user-attachments/assets/b2f74dde-5d58-4d80-8f00-a5007d75c638" />
- <img width="1920" height="445" alt="Screenshot (522)" src="https://github.com/user-attachments/assets/d556be52-60e3-4ccb-9ea4-d099fbe9ed57" />
-</p>
-
-
-
- 🟢 Result: low risk
-<p align="center">
-<img width="1901" height="1080" alt="Screenshot (525)" src="https://github.com/user-attachments/assets/b22dc35d-11ef-49f9-92c4-5f10636c80d5" />
-
-</p>
-
-
- 🆘 Recovery guidance
-<p align="center">
-<img width="1892" height="1080" alt="Screenshot (526)" src="https://github.com/user-attachments/assets/e4db5318-4fe7-4318-a862-fcdad1dad1ee" />
-
-</p>
+| **Route** | **Methods** | **Purpose** |
+|---|---|---|
+| `/` | GET | Home page |
+| `/url` | GET, POST | URL scanning and phishing detection |
+| `/email` | GET, POST | Email scanning using text and/or screenshot |
+| `/sms` | GET, POST | SMS scanning using text, optional sender, and/or screenshot |
+| `/recovery` | GET, POST | Recovery guidance based on incident type |
+| `/dashboard` | GET | Authenticated user dashboard |
+| `/login` | Verify in `App.py` | User login |
+| `/register` | Verify in `App.py` | User registration |
+| `/history` | Verify in `App.py` | User scan history |
 
 
----
+## 📂 Project Structure
 
-## 🔎 How scoring works
-
-```
-Final score = 0.4 × Rule score + 0.6 × ML score
-```
-
-| Final score | Risk |
-|---|---|
-| < 30 | Low |
-| 30 – 59.99 | Medium |
-| ≥ 60 | High |
-
-**Overrides** (`utils/scoring.py`):
-- Any hard flag → final score is raised to **at least 70**.
-- A trusted domain with **no** hard flag → final score is capped at **15**.
-
-**Hard flags**
-
-| Channel | Hard flags |
-|---|---|
-| URL | `@` in URL, IP-address host, punycode / non-ASCII host, brand in wrong place, possible typosquatting, credential keyword + suspicious TLD |
-| Email | credential request (send/share OTP, enter password, CVV), link text ≠ destination, threat + urgency, From/Reply-To domain mismatch |
-| SMS | OTP-sharing request, numeric sender claiming to be a bank/service |
-
-**SMS ML risk** = `P(smishing) + 0.5 × P(spam)`, capped at 100.
-
----
-
-## 📂 Project structure
-
-> Note: This shows the local working directory. Some generated and ignored files are not included in the GitHub repository.
-
-```
-PHISH_SENSE/
+```text
+TRIPHISH-LENS/
+│
 ├── App.py
-├── README.md
 ├── requirements.txt
-├── .gitignore
-├── .vscode/
-│   └── settings.json
+├── README.md
+│
 ├── datasets/
-│   └── .gitkeep
+│   ├── Phishing_Email.csv
+│   ├── PhiUSIIL_Phishing_URL_Dataset.csv
+│   └── spam.csv
+│
 ├── ml_models/
+│   ├── url_ml_model.py
 │   ├── email_ml_model.py
-│   ├── sms_ml_model.py
-│   └── url_ml_model.py
+│   └── sms_ml_model.py
+│
 ├── models/
-│   ├── email_model.pkl
-│   ├── sms_model.pkl
-│   ├── sms_threshold.json
+│   ├── url_model.pkl
 │   ├── url_features.npy
 │   ├── url_features_meta.json
-│   └── url_model.pkl              # large file; stored separately
+│   ├── email_model.pkl
+│   ├── sms_model.pkl
+│   └── sms_threshold.json
+│
+├── templates/
+│   ├── home.html
+│   ├── login.html
+│   ├── register.html
+│   ├── dashboard.html
+│   ├── url.html
+│   ├── email.html
+│   ├── sms.html
+│   ├── result.html
+│   ├── history.html
+│   └── help.html
+│
 ├── static/
 │   └── css/
 │       ├── app.css
 │       └── theme.css
-├── templates/
-│   ├── dashboard.html
-│   ├── email.html
-│   ├── history.html
-│   ├── home.html
-│   ├── login.html
-│   ├── recovery.html
-│   ├── register.html
-│   ├── result.html
-│   ├── sms.html
-│   └── url.html
+│
 ├── tests/
-│   └── test_detection.py
+│
 └── utils/
-    ├── Features.py
-    ├── brands.py
-    ├── scoring.py
-    └── text_rules.py
 ```
 
-### Routes
+## ⚙️ Installation and Setup
 
-| Route | Methods | Purpose |
-|---|---|---|
-| `/` | GET | Home |
-| `/url` | GET, POST | URL scan |
-| `/email` | GET, POST | Email scan (text and/or screenshot) |
-| `/sms` | GET, POST | SMS scan (text, optional sender, and/or screenshot) |
-| `/recovery` | GET, POST | Recovery steps by incident type |
-| `/dashboard` | GET | Authenticated dashboard |
-| `/login` | — | Login page (verify methods in `App.py`) |
-| `/register` | — | Registration page (verify methods in `App.py`) |
-| `/history` | — | Scan history page (verify methods in `App.py`) |
+### Prerequisites
 
----
+- Python 3.13
+- pip
+- Git
+- Tesseract OCR (for OCR functionality)
 
-## 📊 Datasets
-
-The current project folder contains these dataset files:
-
-| Module | Dataset file |
-|---|---|
-| URL | `PhiUSIIL_Phishing_URL_Dataset.csv` |
-| Email | `Phishing_Email.csv` |
-| SMS | `spam.csv` |
-
-The CSV files are excluded from GitHub by `.gitignore` because of their size. Place the required datasets inside `datasets/` before training the models. Check the corresponding trainer in `ml_models/` for the exact column names and label mapping expected by that script.
-
-> Dataset availability and exact preprocessing requirements should be checked against the trainer scripts before retraining.
-
-| Dataset | Required filename | Required columns | Label mapping |
-|---|---|---|---|
-| URL | `PhiUSIIL_Phishing_URL_Dataset.csv` | `URL`, `label` | Raw `1 = legitimate`, `0 = phishing`; reversed during training to `0 = legitimate`, `1 = phishing` |
-| Email | `Phishing_Email.csv` | `Email Text`, `Email Type` | `Safe Email = 0`, `Phishing Email = 1` |
-| SMS | `spam.csv` | `LABEL`, `TEXT` (or `v1`, `v2`) | `ham = 0`, `spam = 1`, `smishing = 2` |
-
-Obtain each dataset separately and place the CSV files inside `datasets/` using the exact filenames shown above. The trainer scripts validate the required columns and labels.
-
-
----
-
-## 🧠 Models
-
-| Model | Algorithm | Notes |
-|---|---|---|
-| URL | `RandomForest` (300 trees, balanced) wrapped in `CalibratedClassifierCV` (isotonic, cv=3) | De-duplicated URLs, domain-grouped 80/20 split (`GroupShuffleSplit`), ~1,000 synthetic "hard negative" URLs (deep paths on legit domains), feature matrix cached to `models/url_features.npy` |
-| Email | TF-IDF (50k features, 1–2 grams) → Logistic Regression (`C=4`, balanced) | Stratified 80/20 split |
-| SMS | TF-IDF word 1–2 grams + char_wb 3–5 grams → Logistic Regression (balanced) | Stratified 80/20 split, saves a smishing alert threshold to `models/sms_threshold.json` |
-
-Each trainer prints a classification report and ROC-AUC (and PR-AUC / confusion matrix for URL and SMS).
-
----
-
-## 📈 Model Performance
-
-All scores below are measured on held-out test sets from the datasets listed above, not on live traffic.
-
-### URL model (36 lexical features + calibrated Random Forest)
-
-Test set: 42,069 URLs (20% domain-grouped split)
-
-| Class | Precision | Recall | F1 | Support |
-|---|---|---|---|---|
-| Legitimate | 0.9894 | 0.9893 | 0.9894 | 27,126 |
-| Phishing | 0.9807 | 0.9807 | 0.9807 | 14,943 |
-
-Accuracy: **98.63%** | ROC-AUC: **0.9967** | PR-AUC: **0.9959**
-
-**Confusion matrix**
-
-| | Predicted legit | Predicted phishing |
-|---|---|---|
-| **Actual legit** | 26837 (TN) | 289 (FP) |
-| **Actual phishing** | 288 (FN) | 14655 (TP) |
-
-- Legitimate URLs flagged as phishing: **1.07%** (289 / 27,126).
-- Phishing URLs missed: **1.93%** (288 / 14,943).
-- Because the split is grouped by domain, no domain appears in both train and test.
-
-> The test set is about 35% phishing, much higher than real traffic, and the PhiUSIIL dataset is relatively easy. Real-world precision will likely be lower, so treat these as upper-bound estimates.
-
-### Email model (TF-IDF + Logistic Regression)
-
-Test set: 7,831 emails (20% stratified split)
-
-| Class | Precision | Recall | F1 | Support |
-|---|---|---|---|---|
-| Legitimate | 0.9965 | 0.9988 | 0.9977 | 3,462 |
-| Phishing | 0.9991 | 0.9973 | 0.9982 | 4,369 |
-
-Accuracy: **99.80%** | ROC-AUC: **0.9998**
-
-**Confusion matrix**
-
-| | Predicted legit | Predicted phishing |
-|---|---|---|
-| **Actual legit** | 3458 (TN) | 4 (FP) |
-| **Actual phishing** | 12 (FN) | 4357 (TP) |
-
-Only 4 legitimate emails were flagged as phishing and 12 phishing emails were missed.
-
-> These scores are on `CEAS_08` (2008), which is an easy and dated corpus, so they likely overstate performance on modern phishing emails.
-
-### SMS model (word + char TF-IDF + Logistic Regression)
-
-Test set: 2,039 messages (20% stratified split, 3 classes)
-
-| Class | Precision | Recall | F1 | Support |
-|---|---|---|---|---|
-| Ham | 1.0000 | 0.9941 | 0.9970 | 679 |
-| Spam | 0.9555 | 0.9779 | 0.9666 | 680 |
-| Smishing | 0.9760 | 0.9588 | 0.9674 | 680 |
-
-Accuracy: **97.69%** | Macro F1: **0.9770**
-
-**Confusion matrix**
-
-| | Predicted ham | Predicted spam | Predicted smishing |
-|---|---|---|---|
-| **Actual ham** | 675 | 3 | 1 |
-| **Actual spam** | 0 | 665 | 15 |
-| **Actual smishing** | 0 | 28 | 652 |
-
-- No spam or smishing message was predicted as ham.
-- The main confusion is between **spam and smishing**: 28 smishing messages were labelled spam and 15 spam messages were labelled smishing. Since the SMS risk score is `P(smishing) + 0.5 × P(spam)`, a smishing message labelled spam still gets a partial risk score.
-- Ham false-positive rate at combined risk ≥ 30%: **1.18%**.
-- Smishing recall: **95.88%**.
-
-> The SMS dataset is small (~10k messages), so performance on new scam styles may be lower.
-
----
-
-## 🌲 Random Forest in this project (URL model)
-
-The **URL detector** is the only module that uses Random Forest. The email and SMS detectors use TF-IDF + Logistic Regression instead, because they work on free text.
-
-### What it is
-
-A Random Forest is an ensemble of many decision trees. Each tree is trained on a random sample of the data and a random subset of features, and the final prediction is the combined vote of all trees. This makes it far more stable than a single tree and resistant to overfitting.
-
-### Why it fits URLs
-
-- The input is a **36-number feature vector** (lengths, counts, flags, ratios), which is tabular data where tree models work very well.
-- It captures non-linear combinations (for example, "long URL **and** many hyphens **and** suspicious TLD") without manual rules.
-- It needs no feature scaling and predicts quickly.
-
-### Where it is used
-
-```
-URL typed by user
-      ↓
-utils/Features.py → analyze_url()      → 36 features
-      ↓
-models/url_model.pkl (Random Forest)   → P(phishing)  = ML score
-      ↓
-App.py: final = 0.4 × rule score + 0.6 × ML score → overrides → risk label
-```
-
-Training lives in `ml_models/url_ml_model.py`; inference is `_class_probability(url_model, features, 1)` in `App.py`.
-### Configuration
-
-| Setting | Value | Why |
-|---|---|---|
-| `n_estimators` | 300 | Enough trees for stable probabilities |
-| `min_samples_leaf` | 2 | Avoids memorizing single URLs |
-| `class_weight` | `balanced_subsample` | Handles class imbalance per tree |
-| `random_state` | 42 | Reproducible results |
-| `n_jobs` | -1 | Uses all CPU cores |
-| Wrapper | `CalibratedClassifierCV(method="isotonic", cv=3)` | Turns raw votes into reliable probabilities, so "85%" means about 85% |
-
-### Training steps
-
-1. Load `URL` and `label` from PhiUSIIL, drop empty rows and duplicate URLs.
-2. Flip labels so `1 = phishing`, `0 = legitimate`.
-3. Extract (or load from cache) the 36 features per URL.
-4. Add synthetic **hard negatives**: benign-looking deep URLs such as `/account/settings/profile` on ~250 legitimate domains, so the model doesn't treat every login or account path as phishing.
-5. Split 80/20 with `GroupShuffleSplit` by registered domain, so the same domain never appears in both train and test.
-6. Fit the calibrated Random Forest, print precision/recall, ROC-AUC, PR-AUC and the confusion matrix, and save `models/url_model.pkl`.
-
-### The 36 features
-
-| Group | Features |
-|---|---|
-| Length and counts | URL, host and path length; counts of `.` `-` `_` `@` `%` `/` `?` `=`; query parameters |
-| Characters | digits, uppercase, letters, digit ratio |
-| Host structure | host tokens, subdomain count, domain label length, longest token, host hyphens, host digits |
-| Security flags | suspicious TLD, brand in wrong place, typosquatting, punycode, non-ASCII, URL shortener, credential keyword count, non-standard port, `data:`/`javascript:` scheme, `//` in path, dangerous file extension, long URL (> 75 chars) |
-| Randomness | domain entropy, vowel/consonant ratio |
-
-### Limitations
-
-- Features are purely **lexical**: the model never visits the page, checks WHOIS or looks at page content.
-- The saved `url_model.pkl` is large (~300 MB) because calibration with `cv=3` stores three fitted forests of 300 trees each.
-- Always load pickles only from files you trained yourself.
-
----
-
-## ⚙️ Setup
+### 1. Clone the Repository
 
 ```bash
-# 1. Create a virtual environment
-python -m venv venv
-venv\Scripts\activate  # Windows CMD
+git clone https://github.com/YOUR_USERNAME/TRIPHISH-LENS.git
+```
 
-# 2. Install dependencies
+### 2. Navigate to Project Directory
+
+```bash
+cd TRIPHISH-LENS
+```
+
+### 3. Create Virtual Environment
+
+```bash
+python -m venv .venv
+```
+
+### 4. Activate Virtual Environment
+
+**Windows CMD**
+
+```bash
+.venv\Scripts\activate
+```
+
+**Linux**
+
+```bash
+source .venv/bin/activate
+```
+
+### 5. Install Dependencies
+
+```bash
 pip install -r requirements.txt
 ```
 
-**Tesseract OCR** must be installed on your OS (not via pip) if you want screenshot scanning.
+### 6. Configure Flask Secret Key
 
-### Train the models
-
-Run from the project root:
+**Windows CMD**
 
 ```bash
-python ml_models/url_ml_model.py
-python ml_models/email_ml_model.py
-python ml_models/sms_ml_model.py
+set FLASK_SECRET_KEY=your-secret-key
 ```
 
-This creates `models/url_model.pkl`, `email_model.pkl`, `sms_model.pkl`, `sms_threshold.json`, `url_features.npy` and `url_features_meta.json`. The first URL run extracts features for ~235k URLs and takes a while; later runs reuse the cache.
+**Linux**
 
-The current GitHub setup excludes the large `models/url_model.pkl` file. Keep your locally trained copy in `models/` when running the app, or arrange separate hosting/download instructions before asking another user to run the URL detector.
+```bash
+export FLASK_SECRET_KEY=your-secret-key
+```
 
-### Configure Flask secret key
-
-Generate a key using:
-
-    python -c "import secrets; print(secrets.token_hex(32))"
-
-Windows CMD:
-
-    set FLASK_SECRET_KEY=YOUR_GENERATED_KEY
-
-PowerShell:
-
-    $env:FLASK_SECRET_KEY="YOUR_GENERATED_KEY"
-
-Linux/macOS:
-
-    export FLASK_SECRET_KEY="YOUR_GENERATED_KEY"
-
-Never commit your actual secret key.
-
-### Run the app
+### 7. Run the Application
 
 ```bash
 python App.py
-# → http://127.0.0.1:5000/
 ```
 
-Enable debug mode with `FLASK_DEBUG=1`. For production, use gunicorn (already in `requirements.txt`):
+### 8. Open in Browser
 
-```bash
-gunicorn App:app
+```text
+http://127.0.0.1:5000
 ```
 
-### Optional: grammar signal
+## 🔒 Security Features
 
-Set `GRAMMAR_ENABLED=1` and `pip install language-tool-python` (requires Java). It adds up to 10 rule points to the email score.
+- Password hashing
+- User authentication and session management
+- Protected dashboard and scanning routes
+- User-specific scan history
+- Server-side scan processing
 
-### Tests
+## ⚠️ Limitations
 
-```bash
-python -m pytest -q
-```
+- Detection results may contain false positives and false negatives.
+- A low-risk result does not guarantee that content is safe.
+- Model performance depends on training data and feature quality.
+- The project is intended for educational purposes and is not a replacement for enterprise security solutions.
 
-Covers URL feature shape and normalization, hard flags, trusted-domain handling, risk thresholds, score combination, email/SMS rules, the "are you free tonight?" false-positive case and empty-input handling.
+## 🚀 Future Scope
 
----
+- Integration with threat intelligence APIs
+- Real-time phishing detection enhancements
+- Automated security alerts
+- Detailed downloadable scan reports
+- Improved machine learning model evaluation
+- Additional cybersecurity detection techniques
 
-## 📝 Notes from code review
+## 🎓 Learning Outcomes
 
-Things worth knowing, or fixing, if you keep developing this:
+- Machine Learning in Cybersecurity
+- Flask Web Application Development
+- Text Classification
+- URL Feature Analysis
+- Database Integration
+- User Authentication
+- Phishing Detection Techniques
 
-1. **Large artifacts.** `url_model.pkl` is ~300 MB and the datasets total ~125 MB. Keep them out of Git (the `.gitignore` already does) or use Git LFS / a release asset.
-2. **`sms_threshold.json` is saved but never read.** `App.py` doesn't use the smishing alert threshold; it relies only on the 0.4/0.6 blend.
-3. **Duplicated URL weights.** `WEIGHTS_URL` in `utils/scoring.py` is unused; the real weights are hard-coded in `_url_rule_score()` in `App.py`. Consider consolidating.
-4. **Unused imports** in `App.py` (`extract_features`, `score_from_points`), and unused legacy helpers `extract_email_features` / `extract_sms_features` in `Features.py`.
+## ⚖️ Disclaimer
 
-5. **Generated model metadata.** `.gitignore` excludes `models/url_features_meta.json`, but keeps `models/sms_threshold.json` tracked.
-6. **`__pycache__/` was included in the zip** and should not be committed.\n7. **Pickle files are not safe to load from untrusted sources.** Only load models you trained yourself.
-8. **Rule coverage is lexical.** Keyword and brand lists are small and fixed, and the trusted-domain list is 26 entries, so unfamiliar legit sites rely entirely on the ML score.
+TRIPHISH LENS is an educational cybersecurity project developed for learning and awareness purposes.
+
+Detection results are provided for informational purposes only. The application does not guarantee complete phishing detection or protection against cyber threats.
 
 ---

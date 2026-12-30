@@ -1,5 +1,5 @@
 /* ==========================================================================
-   PhishSense — app.css
+   TRIPHISH LENS — app.css
    Shared component styles for home, url, email, sms, recovery and dashboard.
    Colours and fonts come from theme.css.
    ========================================================================== */
@@ -311,7 +311,7 @@ form button[type="submit"] { width: 100%; margin-top: 18px; padding: 12px 18px; 
   background: var(--border-strong);
 }
 
-/* ---------- PhishSense Dashboard  ---------- */
+/* ---------- TRIPHISH LENS Dashboard  ---------- */
 
 .dashboard-bg {
     background: #F3F7FC;
@@ -630,7 +630,7 @@ form button[type="submit"] { width: 100%; margin-top: 18px; padding: 12px 18px; 
   * { transition: none ; }
 }
 
-/* ----------PHISHSENSE HOME PAGE ----------*/
+/* ----------TRIPHISH LENS HOME PAGE ----------*/
 
 .index-page {
     background: #f5f8fc;
@@ -795,7 +795,7 @@ form button[type="submit"] { width: 100%; margin-top: 18px; padding: 12px 18px; 
 }
 
 
-/* -----------PHISHSENSE LOGIN PAGE -----------*/
+/* -----------TRIPHISH LENS LOGIN PAGE -----------*/
 
 .login-bg {
     background: linear-gradient(135deg, #071b35, #123d68);
@@ -903,7 +903,7 @@ form button[type="submit"] { width: 100%; margin-top: 18px; padding: 12px 18px; 
     }
 }
 
-/*---------- PHISHSENSE REGISTER PAGE---------- */
+/*---------- TRIPHISH LENS REGISTER PAGE---------- */
 
 /* Register Page Background */
 
@@ -1000,7 +1000,7 @@ body.bg-light .card a:hover {
 
 
 
-/* PhishSense Result Page */
+/* TRIPHISH LENS Result Page */
 
 .result-page {
     background: #f4f7fc;
