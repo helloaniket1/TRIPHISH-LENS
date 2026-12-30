@@ -94,7 +94,8 @@ Detection results are predictions and should not be considered a guarantee of sa
 ## 📸 Screenshots
 
 ### Home Page
-![Home Page](screenshots/home.png)
+![Home Page](screenshots/home.png)<img width="1901" height="907" alt="Screenshot 2026-12-30 224352" src="https://github.com/user-attachments/assets/e0bcc51c-3c92-4ebe-8b4b-9a3b419bd908" />
+
 
 ### Login Page
 ![Login Page](screenshots/login.png)
