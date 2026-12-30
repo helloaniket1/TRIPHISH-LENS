@@ -1,4 +1,4 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 import os
 import re
@@ -382,7 +382,6 @@ def history():
 
 
 @app.route("/")
-@login_required
 def home():
     return render_template("home.html")
 
